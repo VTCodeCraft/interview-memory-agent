@@ -84,7 +84,7 @@ export default function AnalyticsPage() {
               )}
               {rows && rows.length === 0 && <NoAnalytics pending={pending > 0} />}
               {groups.map((group) => (
-                <TypeSection key={group.type ?? "none"} group={group} />
+                <TypeSection key={group.type.key} group={group} />
               ))}
             </div>
             <aside aria-label="Activity and notes" className="flex min-w-0 flex-col gap-6 lg:col-span-4">

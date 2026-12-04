@@ -9,6 +9,7 @@ import { Button, buttonVariants } from "@/components/ui/button";
 import { LinkPending } from "@/components/ui/link-pending";
 import { Select } from "@/components/ui/input";
 import { ROUTES, routeTo } from "@/lib/utils/constants";
+import { ALL_INTERVIEW_TYPES, interviewTypeOptions, matchesInterviewType, normalizeInterviewType, UNRECORDED_INTERVIEW_TYPE, type InterviewType } from "@/lib/utils/interview-type";
 import { cn } from "@/lib/utils";
 import type { Report } from "@/types";
 import {
@@ -16,7 +17,6 @@ import {
   companyLabel,
   dateParts,
   levelLabel,
-  typeLabel,
   type ActiveStatus,
   type DashboardProfile,
   type PendingReport,
@@ -206,14 +206,12 @@ const STATUS_LABEL: Record<RowStatus, string> = {
   processing: "Report processing",
 };
 
-const TYPE_ORDER = ["Technical", "Behavioral", "System design"];
-
 interface HistoryRow {
   key: string;
   href: string;
   title: string;
-  /** Display label; null when the data doesn't say (reports still processing). */
-  type: string | null;
+  /** Null for reports still processing. */
+  type: InterviewType | null;
   level: string | null;
   status: RowStatus;
   date: string;
@@ -228,7 +226,7 @@ function toRows(reports: Report[], pending: PendingReport | null): HistoryRow[] 
       key: report.id,
       href: routeTo.report(report.interviewId),
       title: [context?.role ?? "Interview", companyLabel(context?.company, context?.customCompanyName)].filter(Boolean).join(" · "),
-      type: typeLabel(context?.interviewType),
+      type: normalizeInterviewType(context?.interviewType) ?? UNRECORDED_INTERVIEW_TYPE,
       level: levelLabel(context?.difficulty),
       status: "ready",
       date: context?.endedAt ?? report.createdAt,
@@ -260,16 +258,16 @@ function tally<T extends string>(values: (T | null)[], order: readonly string[] 
 
 export function RecentInterviews({ reports, pending }: { reports: Report[]; pending: PendingReport | null }) {
   const rows = useMemo(() => toRows(reports, pending), [reports, pending]);
-  const [type, setType] = useState("all");
+  const [type, setType] = useState(ALL_INTERVIEW_TYPES);
   const [status, setStatus] = useState("all");
 
-  const types = tally(rows.map((row) => row.type), TYPE_ORDER);
+  const types = interviewTypeOptions(rows);
   const statuses = tally(rows.map((row) => row.status), ["ready", "processing"]);
-  const filtering = type !== "all" || status !== "all";
-  const matches = rows.filter((row) => (type === "all" || row.type === type) && (status === "all" || row.status === status));
+  const filtering = type !== ALL_INTERVIEW_TYPES || status !== "all";
+  const matches = rows.filter((row) => matchesInterviewType(row.type, type) && (status === "all" || row.status === status));
   const shown = matches.slice(0, RECENT_LIMIT);
   const reset = () => {
-    setType("all");
+    setType(ALL_INTERVIEW_TYPES);
     setStatus("all");
   };
 
@@ -292,7 +290,7 @@ export function RecentInterviews({ reports, pending }: { reports: Report[]; pend
               allLabel="All types"
               value={type}
               onChange={setType}
-              options={types.map(([value, count]) => ({ value, label: `${value} (${count})` }))}
+              options={types.map(({ key, label, count }) => ({ value: key, label: `${label} (${count})` }))}
             />
             <FilterSelect
               label="Report status"
@@ -329,7 +327,7 @@ export function RecentInterviews({ reports, pending }: { reports: Report[]; pend
                   title={row.title}
                   meta={
                     <>
-                      {[row.type, row.level].filter(Boolean).join(" · ")}
+                      {[row.type?.label, row.level].filter(Boolean).join(" · ")}
                       {(row.type || row.level) && " · "}
                       <DateText iso={row.date} />
                     </>
@@ -358,7 +356,7 @@ export function RecentInterviews({ reports, pending }: { reports: Report[]; pend
         <div className="flex flex-col items-center px-5 py-10 text-center sm:px-6">
           <p className="text-small font-semibold text-fg">No interviews match these filters</p>
           <p className="mt-1 text-small text-fg-muted">
-            {type !== "all" && status === "processing"
+            {type !== ALL_INTERVIEW_TYPES && status === "processing"
               ? "Reports still being prepared don't have a type yet."
               : "Try another interview type or status."}
           </p>
@@ -518,6 +516,7 @@ function HighlightList({ title, items, icon, tone }: { title: string; items: str
 }
 
 export function PracticeProfile({ profile }: { profile: DashboardProfile }) {
+  const interviewTypes = profile.interviewTypes.map((type) => normalizeInterviewType(type)?.label).filter(Boolean).join(", ");
   const rows: { label: string; value: ReactNode; muted?: boolean }[] = [
     { label: "Target role", value: profile.targetRole || "Not set", muted: !profile.targetRole },
     { label: "Experience", value: profile.experience || "Not set", muted: !profile.experience },
@@ -529,8 +528,8 @@ export function PracticeProfile({ profile }: { profile: DashboardProfile }) {
     },
     {
       label: "Interview types",
-      value: profile.interviewTypes.map((type) => typeLabel(type)).join(", ") || "None selected",
-      muted: profile.interviewTypes.length === 0,
+      value: interviewTypes || "None selected",
+      muted: !interviewTypes,
     },
     {
       label: "Resume",

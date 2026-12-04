@@ -1,9 +1,9 @@
 import type { Report } from "@/types";
 import type { PendingReport } from "@/app/(app)/interviews/_components/dashboard-data";
+import { ALL_INTERVIEW_TYPES, interviewTypeOptions, matchesInterviewType, normalizeInterviewType, UNRECORDED_INTERVIEW_TYPE, type InterviewType } from "../../../../lib/utils/interview-type";
 
 /**
- * View logic for /reports. Pure (type-only imports) so it runs under Vitest
- * without path aliases. Everything is derived from the two existing endpoints:
+ * View logic for /reports, derived from the two existing endpoints:
  * finished reports (GET /api/interview/history) and the one report still being
  * generated, if any (GET /api/interview/pending-report).
  */
@@ -14,8 +14,8 @@ export interface ReportRow {
   key: string;
   interviewId: string;
   title: string;
-  /** Display labels; null when the data doesn't say (always null while processing). */
-  type: string | null;
+  /** Null while processing, when the endpoint provides no type information. */
+  type: InterviewType | null;
   level: string | null;
   status: RowStatus;
   /** When the interview ended (or, while processing, when it was created). */
@@ -24,9 +24,7 @@ export interface ReportRow {
   score: number | null;
 }
 
-/** Label helpers, passed in so this module stays free of runtime imports. */
 export interface RowLabels {
-  type: (value: string | null | undefined) => string | null;
   level: (value: string | null | undefined) => string | null;
   company: (company: string | null | undefined, custom: string | null | undefined) => string | null;
 }
@@ -39,7 +37,7 @@ export function toRows(reports: Report[], pending: PendingReport | null, labels:
       key: report.id,
       interviewId: report.interviewId,
       title: [context?.role || "Interview", labels.company(context?.company, context?.customCompanyName)].filter(Boolean).join(" · "),
-      type: labels.type(context?.interviewType),
+      type: normalizeInterviewType(context?.interviewType) ?? UNRECORDED_INTERVIEW_TYPE,
       level: labels.level(context?.difficulty),
       status: "ready",
       date: context?.endedAt ?? report.createdAt,
@@ -116,16 +114,17 @@ export interface ReportsView {
   sort: SortKey;
 }
 
-export const DEFAULT_VIEW: ReportsView = { q: "", type: "all", level: "all", sort: "newest" };
+export const DEFAULT_VIEW: ReportsView = { q: "", type: ALL_INTERVIEW_TYPES, level: "all", sort: "newest" };
 
 const SORT_KEYS = SORTS.map((sort) => sort.value) as string[];
 
-/** Read the view from the query string. Unknown values fall back to the default. */
+/** Read canonical keys and continue to accept old URLs that contain display labels. */
 export function parseView(params: { get(name: string): string | null }): ReportsView {
   const sort = params.get("sort");
+  const legacyType = params.get("type");
   return {
     q: (params.get("q") ?? "").slice(0, 100),
-    type: params.get("type") || "all",
+    type: params.get("typeKey") || (legacyType !== ALL_INTERVIEW_TYPES ? normalizeInterviewType(legacyType)?.key : null) || ALL_INTERVIEW_TYPES,
     level: params.get("level") || "all",
     sort: sort && SORT_KEYS.includes(sort) ? (sort as SortKey) : "newest",
   };
@@ -135,7 +134,7 @@ export function parseView(params: { get(name: string): string | null }): Reports
 export function viewQuery(view: ReportsView) {
   const params = new URLSearchParams();
   if (view.q.trim()) params.set("q", view.q);
-  if (view.type !== "all") params.set("type", view.type);
+  if (view.type !== ALL_INTERVIEW_TYPES) params.set("typeKey", view.type);
   if (view.level !== "all") params.set("level", view.level);
   if (view.sort !== "newest") params.set("sort", view.sort);
   const query = params.toString();
@@ -144,18 +143,15 @@ export function viewQuery(view: ReportsView) {
 
 /* ── Filtering and sorting ──────────────────────────────────────────────── */
 
-const TYPE_ORDER = ["Technical", "Behavioral", "System design"];
 const LEVEL_ORDER = ["Junior", "Mid-Level", "Senior+"];
 
 /** Distinct values with counts, in a stable order. */
-export function optionCounts(rows: ReportRow[], field: "type" | "level") {
-  const order = field === "type" ? TYPE_ORDER : LEVEL_ORDER;
+export function levelCounts(rows: ReportRow[]) {
   const counts = new Map<string, number>();
-  for (const row of rows) {
-    const value = row[field];
-    if (value) counts.set(value, (counts.get(value) ?? 0) + 1);
+  for (const { level } of rows) {
+    if (level) counts.set(level, (counts.get(level) ?? 0) + 1);
   }
-  const rank = (value: string) => (order.includes(value) ? order.indexOf(value) : order.length);
+  const rank = (value: string) => (LEVEL_ORDER.includes(value) ? LEVEL_ORDER.indexOf(value) : LEVEL_ORDER.length);
   return [...counts.entries()].sort(([a], [b]) => rank(a) - rank(b) || a.localeCompare(b));
 }
 
@@ -163,13 +159,15 @@ export function optionCounts(rows: ReportRow[], field: "type" | "level") {
 export const SEARCH_MIN_ROWS = 6;
 
 /** Which toolbar controls the data supports; the toolbar renders exactly these. */
-export function availableControls(rows: ReportRow[]) {
-  const toolbar = rows.length > 1;
+export function availableControls(rows: ReportRow[], selectedType: string = ALL_INTERVIEW_TYPES) {
+  const types = interviewTypeOptions(rows);
+  // Keep the type control visible while a link has selected the only type.
+  const type = types.length > 1 || types.some((option) => option.key === selectedType);
   return {
-    toolbar,
-    search: toolbar && rows.length >= SEARCH_MIN_ROWS,
-    type: toolbar && optionCounts(rows, "type").length > 1,
-    level: toolbar && optionCounts(rows, "level").length > 1,
+    toolbar: rows.length > 1 || type,
+    search: rows.length >= SEARCH_MIN_ROWS,
+    type,
+    level: levelCounts(rows).length > 1,
   };
 }
 
@@ -180,24 +178,23 @@ export function availableControls(rows: ReportRow[]) {
  * see why or undo it.
  */
 export function effectiveView(view: ReportsView, rows: ReportRow[]): ReportsView {
-  const controls = availableControls(rows);
-  const has = (field: "type" | "level", value: string) => rows.some((row) => row[field] === value);
+  const controls = availableControls(rows, view.type);
   return {
     q: controls.search ? view.q : "",
-    type: controls.type && has("type", view.type) ? view.type : "all",
-    level: controls.level && has("level", view.level) ? view.level : "all",
-    sort: controls.toolbar ? view.sort : "newest",
+    type: rows.some((row) => row.type?.key === view.type) ? view.type : ALL_INTERVIEW_TYPES,
+    level: controls.level && rows.some((row) => row.level === view.level) ? view.level : "all",
+    sort: rows.length > 1 ? view.sort : "newest",
   };
 }
 
 export function isFiltering(view: ReportsView) {
-  return view.q.trim() !== "" || view.type !== "all" || view.level !== "all";
+  return view.q.trim() !== "" || view.type !== ALL_INTERVIEW_TYPES || view.level !== "all";
 }
 
 export function filterRows(rows: ReportRow[], view: ReportsView) {
   const words = view.q.toLowerCase().split(/\s+/).filter(Boolean);
   return rows.filter((row) => {
-    if (view.type !== "all" && row.type !== view.type) return false;
+    if (!matchesInterviewType(row.type, view.type)) return false;
     if (view.level !== "all" && row.level !== view.level) return false;
     const text = row.title.toLowerCase();
     return words.every((word) => text.includes(word));

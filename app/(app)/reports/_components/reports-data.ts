@@ -1,6 +1,6 @@
 import { API } from "@/lib/utils/constants";
 import type { Report } from "@/types";
-import { companyLabel, levelLabel, typeLabel, type PendingReport } from "@/app/(app)/interviews/_components/dashboard-data";
+import { companyLabel, levelLabel, type PendingReport } from "@/app/(app)/interviews/_components/dashboard-data";
 import type { RowLabels } from "./reports-list";
 
 /**
@@ -20,7 +20,7 @@ export interface ReportsData {
 export class ReportsLoadError extends Error {}
 
 /** Same labels as the dashboard, so a report reads the same in both places. */
-export const ROW_LABELS: RowLabels = { type: typeLabel, level: levelLabel, company: companyLabel };
+export const ROW_LABELS: RowLabels = { level: levelLabel, company: companyLabel };
 
 async function getJson(url: string) {
   const response = await fetch(url, { cache: "no-store" });

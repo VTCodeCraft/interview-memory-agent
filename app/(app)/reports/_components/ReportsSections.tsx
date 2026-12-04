@@ -10,6 +10,7 @@ import { Skeleton } from "@/components/ui/feedback";
 import { Input, Select } from "@/components/ui/input";
 import { LinkPending } from "@/components/ui/link-pending";
 import { ROUTES, routeTo } from "@/lib/utils/constants";
+import { ALL_INTERVIEW_TYPES, interviewTypeOptions } from "@/lib/utils/interview-type";
 import { cn } from "@/lib/utils";
 import { Panel } from "@/app/(app)/interviews/_components/DashboardSections";
 import { dateParts } from "@/app/(app)/interviews/_components/dashboard-data";
@@ -19,7 +20,7 @@ import {
   availableControls,
   displayScore,
   meterWidth,
-  optionCounts,
+  levelCounts,
   type ReportRow,
   type ReportSummary,
   type ReportsView,
@@ -129,15 +130,18 @@ export function ReportsList({
   onShowMore: () => void;
 }) {
   const toolbarRef = useRef<HTMLDivElement>(null);
-  const controls = availableControls(rows);
-  const types = optionCounts(rows, "type");
-  const levels = optionCounts(rows, "level");
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const controls = availableControls(rows, view.type);
+  const types = interviewTypeOptions(rows);
+  const levels = levelCounts(rows);
   const remaining = matchCount - shown.length;
 
-  // Both Reset buttons disappear once nothing is filtered, so move focus to
-  // the first control (still there) instead of letting it fall to the page.
+  // The reset button and a link-selected type control may disappear on reset.
   const reset = () => {
-    toolbarRef.current?.querySelector<HTMLElement>("input, select")?.focus();
+    const target = controls.type && types.length === 1
+      ? headingRef.current
+      : toolbarRef.current?.querySelector<HTMLElement>("input, select");
+    target?.focus();
     onReset();
   };
 
@@ -161,7 +165,7 @@ export function ReportsList({
   return (
     <Panel>
       <div className="flex items-center justify-between gap-4 border-b border-line-subtle px-5 py-4 sm:px-6">
-        <h2 className="text-subheading text-fg">All reports</h2>
+        <h2 ref={headingRef} tabIndex={-1} className="text-subheading text-fg">All reports</h2>
         <p className="text-small text-fg-muted">
           {readyCount > 0 && (
             <>
@@ -193,7 +197,7 @@ export function ReportsList({
                 label="Interview type"
                 value={view.type}
                 onChange={(type) => onViewChange({ type })}
-                options={[{ value: "all", label: "All types" }, ...types.map(([value, count]) => ({ value, label: `${value} (${count})` }))]}
+                options={[{ value: ALL_INTERVIEW_TYPES, label: "All types" }, ...types.map(({ key, label, count }) => ({ value: key, label: `${label} (${count})` }))]}
                 className={controls.level ? undefined : "col-span-2"}
               />
             )}
@@ -206,13 +210,15 @@ export function ReportsList({
                 className={controls.type ? undefined : "col-span-2"}
               />
             )}
-            <ToolbarSelect
-              label="Sort by"
-              value={view.sort}
-              onChange={(sort) => onViewChange({ sort: sort as SortKey })}
-              options={SORTS.map((sort) => ({ value: sort.value, label: sort.label }))}
-              className="col-span-2"
-            />
+            {rows.length > 1 && (
+              <ToolbarSelect
+                label="Sort by"
+                value={view.sort}
+                onChange={(sort) => onViewChange({ sort: sort as SortKey })}
+                options={SORTS.map((sort) => ({ value: sort.value, label: sort.label }))}
+                className="col-span-2"
+              />
+            )}
           </div>
           {/* Always present, so the count is announced when filters change. */}
           <p aria-live="polite" className="sr-only">
@@ -266,7 +272,7 @@ export function ReportsList({
         <div className="flex flex-col items-center px-5 py-12 text-center sm:px-6">
           <p className="text-small font-semibold text-fg">No reports match</p>
           <p className="mt-1 max-w-[40ch] text-small text-fg-muted">
-            {rows.some((row) => row.status === "processing") && (view.type !== "all" || view.level !== "all")
+            {rows.some((row) => row.status === "processing") && (view.type !== ALL_INTERVIEW_TYPES || view.level !== "all")
               ? "Reports still being prepared don't have a type or level yet. Try other filters."
               : "Try a different search or filter."}
           </p>
@@ -280,7 +286,7 @@ export function ReportsList({
 }
 
 function ReportRowLink({ row }: { row: ReportRow }) {
-  const meta = [row.type, row.level].filter(Boolean).join(" · ");
+  const meta = [row.type?.label, row.level].filter(Boolean).join(" · ");
   const processing = row.status === "processing";
 
   // Below md: title and score share the first line and the details run the

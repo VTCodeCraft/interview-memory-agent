@@ -38,7 +38,7 @@ proposed investigation. Never include secrets, tokens or environment values.
 | FDI-014 | Profile API sends the full resume record, including extracted text, to the browser | Dashboard | P2 | open |
 | FDI-015 | No way to list all interviews with their status | Dashboard | P2 | decision |
 | FDI-016 | Failed report generation is not surfaced outside the report URL | Dashboard | P3 | open |
-| FDI-017 | Interview type stored in two formats | Dashboard | P3 | open |
+| FDI-017 | Interview type stored in two formats | Dashboard | P3 | open (backend); frontend normalization resolved |
 | FDI-018 | Interview analytics row is never updated | Interview setup | P3 | decision |
 | FDI-019 | Memory insights and timeline endpoints are 501 placeholders; no endpoint returns saved memory | Interview setup | P2 | open |
 | FDI-020 | Cancelling while questions are generated still uses up an interview | Interview setup | P3 | decision |
@@ -254,6 +254,8 @@ that owns them. These are not logic issues.
 - **Evidence**: Read. The dashboard maps both formats in `app/(app)/interviews/_components/dashboard-data.ts` (`typeLabel`).
 - **Investigate**: Store one canonical key on interviews and map to labels in the UI; migrate existing rows if needed.
 - **Also affects `/analytics` (2026-10-27)**: `POST /api/interview/start` accepts any string as `interviewType` (`z.string().min(1)`). Analytics tidies stored values before labelling (trims, treats spaces, underscores and hyphens alike, groups unknown types case-insensitively, blank counts as "Type not recorded"), so `System Design`, `system_design` and `system-design` form one group and no report is dropped. The shared `typeLabel` used by the dashboard and `/reports` only handles case and spaces, so for an unusual spelling (for example `system-design` or a padded value) the "View reports" link from Analytics may not match those rows in the `/reports` type filter.
+- **Frontend resolved (2026-12-04)**: Dashboard, Reports list and detail, and Analytics use `lib/utils/interview-type.ts` for comparison keys and display labels. Counts, filters, groups and Analytics report links use the same keys. Existing `/reports?type=…` links remain readable. Historical types remain visible, and finished reports with no recorded type can be filtered separately from reports still processing.
+- **Backend remains open**: The start API still accepts arbitrary nonempty strings, interviews and profiles still store different formats, and historical rows are unchanged. Canonical storage, input validation and any data migration require a separate backend task.
 
 ## FDI-018: Interview analytics row is never updated
 

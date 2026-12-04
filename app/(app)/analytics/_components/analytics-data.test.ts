@@ -1,10 +1,11 @@
 import { describe, expect, it } from "vitest";
 
 import type { Report } from "@/types";
+import { normalizeInterviewType, UNRECORDED_INTERVIEW_TYPE } from "../../../../lib/utils/interview-type";
+import { DEFAULT_VIEW, effectiveView, filterRows, parseView, toRows, viewQuery } from "../../reports/_components/reports-list";
 import {
   categoryAverages,
   groupByType,
-  normalizeType,
   scoreStats,
   toAnalyticsRows,
   weekStart,
@@ -13,7 +14,6 @@ import {
 } from "./analytics-data";
 
 const labels = {
-  type: (value: string | null | undefined) => (value ? (value === "System Design" ? "System design" : value) : null),
   level: (value: string | null | undefined) => (value ? ({ EASY: "Junior", MEDIUM: "Mid-Level", HARD: "Senior+" } as Record<string, string>)[value] ?? value : null),
   company: (company: string | null | undefined, custom: string | null | undefined) => custom || (company && company !== "Other" ? company : null),
 };
@@ -56,7 +56,7 @@ function report(id: string, overrides: { type?: string | null; difficulty?: stri
 const row = (date: string, overall: number | null, extra: Partial<AnalyticsRow> = {}): AnalyticsRow => ({
   interviewId: date,
   date,
-  type: "Technical",
+  type: { key: "technical", label: "Technical" },
   level: "Mid-Level",
   title: "Frontend Engineer",
   overall,
@@ -67,39 +67,36 @@ const row = (date: string, overall: number | null, extra: Partial<AnalyticsRow> 
 describe("toAnalyticsRows", () => {
   it("keeps only real values and labels", () => {
     const [first] = toAnalyticsRows([report("a", { type: "System Design", difficulty: "HARD", endedAt: null, overall: Number.NaN })], labels);
-    expect(first).toMatchObject({ interviewId: "a", type: "System design", level: "Senior+", title: "Frontend Engineer", overall: null, date: "2026-10-01T12:00:00.000Z" });
+    expect(first).toMatchObject({ interviewId: "a", type: { key: "system_design", label: "System design" }, level: "Senior+", title: "Frontend Engineer", overall: null, date: "2026-10-01T12:00:00.000Z" });
     expect(first.categories.technicalScore).toBe(80);
   });
 });
 
-describe("interview type normalisation", () => {
-  // Same rules as typeLabel in app/(app)/interviews/_components/dashboard-data.ts.
-  const TYPES: Record<string, string> = { technical: "Technical", behavioral: "Behavioral", system_design: "System design" };
-  const realLabels = {
-    ...labels,
-    type: (value: string | null | undefined) => (value ? TYPES[value.toLowerCase().replace(/\s+/g, "_")] ?? value : null),
-  };
+describe("Analytics links to Reports", () => {
+  it("selects exactly the finished reports in each known, historical, and unrecorded group", () => {
+    const types = ["System Design", "system_design", " system-design ", "SYSTEM DESIGN", "system design", "Coding Round", "coding_round", "all", "missing", "", null, "  "];
+    const reports = types.map((type, index) => report(`t${index}`, { type }));
+    reports.push({ ...report("no-context"), interviewContext: undefined });
+    const groups = groupByType(toAnalyticsRows(reports, labels));
+    const pending = { interviewId: "pending", role: "Engineer", company: null, createdAt: "2026-10-03T00:00:00Z" };
+    const reportRows = toRows(reports, pending, labels);
 
-  it("tidies spacing, underscores and hyphens, and treats blanks as not recorded", () => {
-    expect(normalizeType("System Design")).toBe("System Design");
-    expect(normalizeType("system_design")).toBe("system design");
-    expect(normalizeType(" system-design ")).toBe("system design");
-    expect(normalizeType("  Technical ")).toBe("Technical");
-    expect(normalizeType("   ")).toBeNull();
-    expect(normalizeType(null)).toBeNull();
-    expect(normalizeType(5)).toBeNull();
-  });
-
-  it("groups every stored spelling of a type together and drops no report", () => {
-    const types = ["System Design", "system_design", " system-design ", "SYSTEM DESIGN", "Coding", "coding", "", null, "  "];
-    const rows = toAnalyticsRows(types.map((type, i) => report(`t${i}`, { type })), realLabels);
-    const groups = groupByType(rows);
-    expect(groups.map((g) => [g.type, g.rows.length])).toEqual([
-      ["System design", 4],
-      ["Coding", 2],
-      [null, 3],
+    expect(groups.map((group) => [group.type.label, group.rows.length])).toEqual([
+      ["System design", 5],
+      ["Coding Round", 2],
+      ["all", 1],
+      ["missing", 1],
+      ["Type not recorded", 4],
     ]);
-    expect(groups.reduce((sum, g) => sum + g.rows.length, 0)).toBe(types.length);
+    expect(groups.reduce((sum, group) => sum + group.rows.length, 0)).toBe(reports.length);
+    for (const group of groups) {
+      const query = viewQuery({ ...DEFAULT_VIEW, type: group.type.key });
+      const view = effectiveView(parseView(new URLSearchParams(query)), reportRows);
+      expect(view.type).toBe(group.type.key);
+      expect(filterRows(reportRows, view).map((match) => match.interviewId).sort()).toEqual(
+        group.rows.map((match) => match.interviewId).sort(),
+      );
+    }
   });
 });
 
@@ -107,14 +104,14 @@ describe("groupByType", () => {
   it("never mixes types, orders by size, and lists each group oldest first", () => {
     const groups = groupByType([
       row("2026-10-05", 70),
-      row("2026-10-03", 60, { type: "Behavioral" }),
+      row("2026-10-03", 60, { type: normalizeInterviewType("Behavioral")! }),
       row("2026-10-01", 50),
-      row("2026-10-04", 65, { type: null }),
+      row("2026-10-04", 65, { type: UNRECORDED_INTERVIEW_TYPE }),
     ]);
-    expect(groups.map((g) => [g.type, g.rows.length])).toEqual([
+    expect(groups.map((g) => [g.type.label, g.rows.length])).toEqual([
       ["Technical", 2],
       ["Behavioral", 1],
-      [null, 1],
+      ["Type not recorded", 1],
     ]);
     expect(groups[0].rows.map((r) => r.date)).toEqual(["2026-10-01", "2026-10-05"]);
     expect(groups[0]).toMatchObject({ first: "2026-10-01", last: "2026-10-05" });

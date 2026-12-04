@@ -89,20 +89,10 @@ export async function loadDashboard(): Promise<DashboardData> {
   };
 }
 
-/* Labels. Interviews store their type as shown in setup ("System Design");
-   the profile stores keys ("system_design"). */
-
 const LEVELS: Record<string, string> = { EASY: "Junior", MEDIUM: "Mid-Level", HARD: "Senior+" };
-const TYPES: Record<string, string> = { technical: "Technical", behavioral: "Behavioral", system_design: "System design" };
 
 export function levelLabel(value: string | null | undefined) {
   return value ? (LEVELS[value] ?? value) : null;
-}
-
-export function typeLabel(value: string | null | undefined) {
-  if (!value) return null;
-  const key = value.toLowerCase().replace(/\s+/g, "_");
-  return TYPES[key] ?? value;
 }
 
 export function companyLabel(company: string | null | undefined, custom: string | null | undefined) {

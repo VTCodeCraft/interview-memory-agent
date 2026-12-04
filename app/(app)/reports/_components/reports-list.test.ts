@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { Report } from "@/types";
+import { interviewTypeOptions, normalizeInterviewType, UNRECORDED_INTERVIEW_TYPE } from "../../../../lib/utils/interview-type";
 import {
   DEFAULT_VIEW,
   availableControls,
@@ -9,7 +10,7 @@ import {
   filterRows,
   isFiltering,
   meterWidth,
-  optionCounts,
+  levelCounts,
   parseView,
   sortRows,
   summarize,
@@ -19,7 +20,6 @@ import {
 } from "./reports-list";
 
 const labels = {
-  type: (value: string | null | undefined) => (value ? value.replace("system_design", "System design") : null),
   level: (value: string | null | undefined) => (value ? ({ EASY: "Junior", HARD: "Senior+" } as Record<string, string>)[value] ?? value : null),
   company: (company: string | null | undefined, custom: string | null | undefined) =>
     custom || (company && company !== "Other" ? company : null),
@@ -64,7 +64,7 @@ const row = (key: string, date: string, score: number | null, extra: Partial<Rep
   key,
   interviewId: key,
   title: key,
-  type: "Technical",
+  type: normalizeInterviewType("Technical"),
   level: "Senior+",
   status: score === null ? "processing" : "ready",
   date,
@@ -79,7 +79,7 @@ describe("toRows", () => {
       key: "r-a",
       interviewId: "a",
       title: "Frontend Engineer · Google",
-      type: "Technical",
+      type: { key: "technical", label: "Technical" },
       level: "Senior+",
       status: "ready",
       date: "2026-10-01T11:00:00.000Z",
@@ -87,10 +87,10 @@ describe("toRows", () => {
     });
   });
 
-  it("falls back to the report date and leaves unknown fields empty", () => {
+  it("falls back to the report date and labels missing types as unrecorded", () => {
     const [first] = toRows([report("a", { endedAt: null, type: null, difficulty: null, company: "Other" })], null, labels);
     expect(first.date).toBe("2026-10-01T12:00:00.000Z");
-    expect(first.type).toBeNull();
+    expect(first.type).toEqual(UNRECORDED_INTERVIEW_TYPE);
     expect(first.level).toBeNull();
     expect(first.title).toBe("Frontend Engineer");
   });
@@ -141,7 +141,7 @@ describe("view state", () => {
     expect(parseView(params(""))).toEqual(DEFAULT_VIEW);
     expect(parseView(params("sort=score-high&type=Technical&level=Junior&q=google"))).toEqual({
       q: "google",
-      type: "Technical",
+      type: "technical",
       level: "Junior",
       sort: "score-high",
     });
@@ -150,32 +150,58 @@ describe("view state", () => {
 
   it("writes only non-default values", () => {
     expect(viewQuery(DEFAULT_VIEW)).toBe("");
-    expect(viewQuery({ ...DEFAULT_VIEW, sort: "oldest", type: "System design" })).toBe("?type=System+design&sort=oldest");
+    expect(viewQuery({ ...DEFAULT_VIEW, sort: "oldest", type: "system_design" })).toBe("?typeKey=system_design&sort=oldest");
     expect(viewQuery({ ...DEFAULT_VIEW, q: "   " })).toBe("");
   });
 
   it("drops filters that match nothing in the data", () => {
-    const rows = [row("a", "2026-10-01", 80), row("b", "2026-10-02", 70, { type: "Behavioral", level: "Junior" })];
-    expect(effectiveView({ ...DEFAULT_VIEW, type: "System design", level: "Junior" }, rows)).toMatchObject({ type: "all", level: "Junior" });
+    const rows = [row("a", "2026-10-01", 80), row("b", "2026-10-02", 70, { type: normalizeInterviewType("Behavioral"), level: "Junior" })];
+    expect(effectiveView({ ...DEFAULT_VIEW, type: "system_design", level: "Junior" }, rows)).toMatchObject({ type: "all", level: "Junior" });
   });
 
   it("ignores URL values whose control isn't on screen", () => {
     // Three rows, one type and one level among them: no search box, no type or level select.
     const rows = [row("a", "2026-10-01", 80), row("b", "2026-10-02", 70), row("p", "2026-10-03", null, { type: null, level: null })];
     expect(availableControls(rows)).toEqual({ toolbar: true, search: false, type: false, level: false });
-    expect(effectiveView({ q: "google", type: "Technical", level: "Senior+", sort: "oldest" }, rows)).toEqual({
+    expect(effectiveView({ q: "google", type: "all", level: "Senior+", sort: "oldest" }, rows)).toEqual({
       ...DEFAULT_VIEW,
       sort: "oldest",
     });
     // A single report has no toolbar at all, so nothing from the URL applies.
     expect(availableControls([rows[0]]).toolbar).toBe(false);
-    expect(effectiveView({ q: "x", type: "Technical", level: "all", sort: "score-low" }, [rows[0]])).toEqual(DEFAULT_VIEW);
+    expect(effectiveView({ q: "x", type: "all", level: "all", sort: "score-low" }, [rows[0]])).toEqual(DEFAULT_VIEW);
+  });
+
+  it("keeps a linked type active and selectable when it is the only recorded option", () => {
+    const view = parseView(params("type=Technical"));
+    const rows = [row("a", "2026-10-01", 80), row("p", "2026-10-03", null, { type: null, level: null })];
+    expect(availableControls([rows[0]], view.type)).toMatchObject({ toolbar: true, type: true });
+    expect(filterRows(rows, effectiveView(view, rows)).map((match) => match.key)).toEqual(["a"]);
+  });
+
+  it.each(["System+Design", "system_design", "system-design", "SYSTEM%20DESIGN", "%20system%20design%20"])(
+    "keeps legacy type=%s URLs compatible",
+    (value) => {
+      const rows = toRows([report("a", { type: "System Design" }), report("b", { type: "system-design" }), report("c")], null, labels);
+      const view = effectiveView(parseView(params(`type=${value}`)), rows);
+      expect(view.type).toBe("system_design");
+      expect(filterRows(rows, view).map((match) => match.interviewId)).toEqual(["a", "b"]);
+      expect(parseView(params(viewQuery(view)))).toEqual(view);
+    },
+  );
+
+  it("distinguishes old unknown labels from canonical query keys and all types", () => {
+    expect(parseView(params("type=%20Coding-Round%20")).type).toBe("historical:coding_round");
+    expect(parseView(params("type=missing")).type).toBe("historical:missing");
+    expect(parseView(params("typeKey=missing&type=Technical")).type).toBe("missing");
+    expect(parseView(params("type=all"))).toEqual(DEFAULT_VIEW);
+    expect(parseView(params("type=%20")).type).toBe(DEFAULT_VIEW.type);
   });
 
   it("shows search from six rows and selects only when there's a choice", () => {
-    const many = Array.from({ length: 6 }, (_, i) => row(`r${i}`, "2026-10-01", 70, i === 0 ? { type: "Behavioral" } : {}));
+    const many = Array.from({ length: 6 }, (_, i) => row(`r${i}`, "2026-10-01", 70, i === 0 ? { type: normalizeInterviewType("Behavioral") } : {}));
     expect(availableControls(many)).toEqual({ toolbar: true, search: true, type: true, level: false });
-    expect(effectiveView({ ...DEFAULT_VIEW, q: "front", type: "Behavioral" }, many)).toMatchObject({ q: "front", type: "Behavioral" });
+    expect(effectiveView({ ...DEFAULT_VIEW, q: "front", type: "behavioral" }, many)).toMatchObject({ q: "front", type: "behavioral" });
   });
 
   it("knows when a filter is applied", () => {
@@ -188,13 +214,13 @@ describe("view state", () => {
 describe("filterRows and sortRows", () => {
   const rows = [
     row("Frontend · Google", "2026-10-01", 64),
-    row("Backend · Stripe", "2026-10-05", 88, { type: "System design", level: "Junior" }),
+    row("Backend · Stripe", "2026-10-05", 88, { type: normalizeInterviewType("System design"), level: "Junior" }),
     row("Frontend · Meta", "2026-10-03", 71),
     row("Platform", "2026-10-06", null, { type: null, level: null }),
   ];
 
   it("filters by type, level and every search word", () => {
-    expect(filterRows(rows, { ...DEFAULT_VIEW, type: "Technical" }).map((r) => r.key)).toEqual(["Frontend · Google", "Frontend · Meta"]);
+    expect(filterRows(rows, { ...DEFAULT_VIEW, type: "technical" }).map((r) => r.key)).toEqual(["Frontend · Google", "Frontend · Meta"]);
     expect(filterRows(rows, { ...DEFAULT_VIEW, level: "Junior" }).map((r) => r.key)).toEqual(["Backend · Stripe"]);
     expect(filterRows(rows, { ...DEFAULT_VIEW, q: "front META" }).map((r) => r.key)).toEqual(["Frontend · Meta"]);
   });
@@ -213,11 +239,11 @@ describe("filterRows and sortRows", () => {
   });
 
   it("counts filter options in a stable order", () => {
-    expect(optionCounts(rows, "type")).toEqual([
-      ["Technical", 2],
-      ["System design", 1],
+    expect(interviewTypeOptions(rows)).toEqual([
+      { key: "technical", label: "Technical", count: 2 },
+      { key: "system_design", label: "System design", count: 1 },
     ]);
-    expect(optionCounts(rows, "level")).toEqual([
+    expect(levelCounts(rows)).toEqual([
       ["Junior", 1],
       ["Senior+", 2],
     ]);

@@ -7,7 +7,8 @@ import { buttonVariants } from "@/components/ui/button";
 import { ROUTES, routeTo } from "@/lib/utils/constants";
 import { cn } from "@/lib/utils";
 import type { Report } from "@/types";
-import { companyLabel, dateParts, levelLabel, typeLabel } from "@/app/(app)/interviews/_components/dashboard-data";
+import { companyLabel, dateParts, levelLabel } from "@/app/(app)/interviews/_components/dashboard-data";
+import { normalizeInterviewType, UNRECORDED_INTERVIEW_TYPE } from "@/lib/utils/interview-type";
 import { displayScore, meterWidth } from "@/app/(app)/reports/_components/reports-list";
 import RefreshReportButton from "../RefreshReportButton";
 import {
@@ -73,7 +74,7 @@ export function ReadyReport({ report }: { report: Report }) {
   const context = report.interviewContext;
   const meta = [
     companyLabel(context?.company, context?.customCompanyName),
-    typeLabel(context?.interviewType),
+    (normalizeInterviewType(context?.interviewType) ?? UNRECORDED_INTERVIEW_TYPE).label,
     levelLabel(context?.difficulty),
   ].filter(Boolean);
   const date = context?.endedAt ?? report.createdAt;

@@ -1,15 +1,16 @@
 "use client";
 
-import type { ReactNode } from "react";
+import { useId, type ReactNode } from "react";
 import Link from "next/link";
 import { ArrowRight, BarChart3 } from "lucide-react";
 
 import { buttonVariants } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/feedback";
 import { ROUTES } from "@/lib/utils/constants";
+import { UNRECORDED_INTERVIEW_TYPE } from "@/lib/utils/interview-type";
 import { cn } from "@/lib/utils";
 import { useSettingsStore } from "@/store/useSettingsStore";
-import { displayScore, meterWidth } from "@/app/(app)/reports/_components/reports-list";
+import { DEFAULT_VIEW, displayScore, meterWidth, viewQuery } from "@/app/(app)/reports/_components/reports-list";
 import { categoryAverages, scoreStats, weeklyCounts, type AnalyticsRow, type TypeGroup } from "./analytics-data";
 import { DateText, ScoreTrend, WeeklyColumns } from "./Charts";
 
@@ -69,15 +70,15 @@ function signed(points: number) {
 }
 
 export function TypeSection({ group }: { group: TypeGroup }) {
-  const title = group.type ?? "Type not recorded";
+  const headingId = useId();
+  const title = group.type.label;
+  const missingType = group.type.key === UNRECORDED_INTERVIEW_TYPE.key;
   const stats = scoreStats(group.rows);
   const categories = categoryAverages(group.rows);
   // One sample size for the heading when every category has it; otherwise each row shows its own.
   const sameCount = categories.every((category) => category.count === categories[0]?.count) ? (categories[0]?.count ?? null) : null;
   const trend = group.rows.flatMap((row) => (row.overall !== null ? [{ date: row.date, score: row.overall, level: row.level, title: row.title }] : []));
-  const reportsHref = group.type ? `${ROUTES.reports}?type=${encodeURIComponent(group.type)}` : ROUTES.reports;
-  // ids are space-separated lists in aria-labelledby, so the title can't be used as is.
-  const headingId = `type-${title.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
+  const reportsHref = `${ROUTES.reports}${viewQuery({ ...DEFAULT_VIEW, type: group.type.key })}`;
 
   return (
     <Panel aria-labelledby={headingId}>
@@ -105,8 +106,7 @@ export function TypeSection({ group }: { group: TypeGroup }) {
           href={reportsHref}
           className="inline-flex min-h-8 shrink-0 items-center gap-1 rounded-control text-small font-medium text-brand underline-offset-4 hover:text-brand-hover hover:underline focus-ring"
         >
-          {/* A missing type can't be filtered on, so that link opens the full list. */}
-          {group.type ? "View reports" : "View all reports"}
+          View reports
           <ArrowRight aria-hidden strokeWidth={1.75} className="size-3.5" />
         </Link>
       </div>
@@ -175,7 +175,7 @@ export function TypeSection({ group }: { group: TypeGroup }) {
                   ))}
                 </ul>
                 <p className="mt-3 text-label text-fg-subtle">
-                  Every category is rated in every interview, whatever its type, so some may matter less for {title === "Type not recorded" ? "these" : title.toLowerCase()} interviews.
+                  Every category is rated in every interview, whatever its type, so some may matter less for {missingType ? "these" : title.toLowerCase()} interviews.
                 </p>
               </div>
             )}

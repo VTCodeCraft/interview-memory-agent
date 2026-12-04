@@ -1,9 +1,9 @@
 import type { Report } from "@/types";
 import type { RowLabels } from "@/app/(app)/reports/_components/reports-list";
+import { interviewTypeRank, normalizeInterviewType, UNRECORDED_INTERVIEW_TYPE, type InterviewType } from "../../../../lib/utils/interview-type";
 
 /**
- * View logic for /analytics. Pure (type-only imports) so it runs under Vitest
- * without path aliases. Everything comes from finished reports
+ * View logic for /analytics. Everything comes from finished reports
  * (GET /api/interview/history): one report per interview, with an overall and
  * five category scores (0-100 from the AI evaluator, not validated: FDI-027).
  *
@@ -26,8 +26,7 @@ export interface AnalyticsRow {
   interviewId: string;
   /** When the interview ended, or when the report was created. */
   date: string;
-  /** Display label; null when the interview didn't record a type. */
-  type: string | null;
+  type: InterviewType;
   level: string | null;
   title: string;
   overall: number | null;
@@ -41,19 +40,6 @@ const time = (iso: string) => {
   return Number.isNaN(value) ? 0 : value;
 };
 
-/**
- * Tidy a stored interview type before labelling it. Setup stores labels such
- * as "System Design", the profile stores keys such as "system_design"
- * (FDI-017), and the start API accepts any string, so stray spaces, hyphens or
- * underscores must not split one type into several groups. Blank means not
- * recorded.
- */
-export function normalizeType(value: unknown): string | null {
-  if (typeof value !== "string") return null;
-  const tidy = value.trim().replace(/[\s_-]+/g, " ");
-  return tidy || null;
-}
-
 export function toAnalyticsRows(reports: Report[], labels: RowLabels): AnalyticsRow[] {
   return reports.map((report) => {
     const context = report.interviewContext;
@@ -64,7 +50,7 @@ export function toAnalyticsRows(reports: Report[], labels: RowLabels): Analytics
     return {
       interviewId: report.interviewId,
       date: context?.endedAt ?? report.createdAt,
-      type: labels.type(normalizeType(context?.interviewType)),
+      type: normalizeInterviewType(context?.interviewType) ?? UNRECORDED_INTERVIEW_TYPE,
       level: labels.level(context?.difficulty),
       title: [context?.role || "Interview", labels.company(context?.company, context?.customCompanyName)].filter(Boolean).join(" · "),
       overall: finite(evaluation?.overallScore) ? evaluation.overallScore : null,
@@ -76,8 +62,7 @@ export function toAnalyticsRows(reports: Report[], labels: RowLabels): Analytics
 /* ── Grouping by interview type ─────────────────────────────────────────── */
 
 export interface TypeGroup {
-  /** Null groups interviews that didn't record a type. */
-  type: string | null;
+  type: InterviewType;
   /** Oldest first. */
   rows: AnalyticsRow[];
   /** Distinct levels present, so mixed levels can be pointed out. */
@@ -86,26 +71,20 @@ export interface TypeGroup {
   last: string;
 }
 
-const TYPE_ORDER = ["Technical", "Behavioral", "System design"];
-
 /** One group per interview type; scores are never mixed across types. */
 export function groupByType(rows: AnalyticsRow[]): TypeGroup[] {
-  // Keyed case-insensitively so an unrecognised type stored as "Coding" and
-  // "coding" stays one group; it is shown with the first spelling seen.
-  const groups = new Map<string | null, { type: string | null; list: AnalyticsRow[] }>();
+  const groups = new Map<string, AnalyticsRow[]>();
   for (const row of rows) {
-    const key = row.type?.toLowerCase() ?? null;
-    const group = groups.get(key) ?? { type: row.type, list: [] };
-    group.list.push(row);
-    groups.set(key, group);
+    const group = groups.get(row.type.key) ?? [];
+    group.push(row);
+    groups.set(row.type.key, group);
   }
 
-  const rank = (type: string | null) => (type === null ? TYPE_ORDER.length + 1 : TYPE_ORDER.includes(type) ? TYPE_ORDER.indexOf(type) : TYPE_ORDER.length);
   return [...groups.values()]
-    .map(({ type, list }) => {
+    .map((list) => {
       const sorted = [...list].sort((a, b) => time(a.date) - time(b.date));
       return {
-        type,
+        type: list[0].type,
         rows: sorted,
         levels: [...new Set(sorted.map((row) => row.level).filter((level): level is string => Boolean(level)))],
         first: sorted[0].date,
@@ -113,7 +92,10 @@ export function groupByType(rows: AnalyticsRow[]): TypeGroup[] {
       };
     })
     // Recorded types first (most interviews first); "Type not recorded" always last.
-    .sort((a, b) => Number(a.type === null) - Number(b.type === null) || b.rows.length - a.rows.length || rank(a.type) - rank(b.type));
+    .sort((a, b) =>
+      Number(a.type.key === UNRECORDED_INTERVIEW_TYPE.key) - Number(b.type.key === UNRECORDED_INTERVIEW_TYPE.key) ||
+      b.rows.length - a.rows.length || interviewTypeRank(a.type.key) - interviewTypeRank(b.type.key),
+    );
 }
 
 /* ── Statistics within one type ─────────────────────────────────────────── */
