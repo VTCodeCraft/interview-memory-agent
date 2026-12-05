@@ -1,17 +1,18 @@
-import { NextRequest, NextResponse } from "next/server";
+import { NextResponse } from "next/server";
 import { requireUserId, getOrCreateDBUser, AuthError } from "@/services/auth.service";
 import { errorResponse, ok } from "@/lib/utils/api";
 import type { MemoryNode } from "@/types";
 import { prisma } from "@/lib/db/prisma";
+import { interviewsAfterMemoryReset } from "@/lib/cognee/memory-window";
 
-export async function GET(request: NextRequest) {
+export async function GET() {
   try {
     const clerkId = await requireUserId();
-    await getOrCreateDBUser(clerkId);
+    const user = await getOrCreateDBUser(clerkId);
 
     // Fetch all reports for the user to aggregate memory facts directly from DB
     const reports = await prisma.report.findMany({
-      where: { interview: { user: { clerkId } } },
+      where: { interview: { userId: user.id, ...interviewsAfterMemoryReset(user.cogneeMemoryResetAt) } },
       orderBy: { createdAt: "desc" },
       take: 10,
     });

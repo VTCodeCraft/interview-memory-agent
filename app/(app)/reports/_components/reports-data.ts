@@ -2,6 +2,7 @@ import { API } from "@/lib/utils/constants";
 import type { Report } from "@/types";
 import { companyLabel, levelLabel, type PendingReport } from "@/app/(app)/interviews/_components/dashboard-data";
 import type { RowLabels } from "./reports-list";
+import { parseOrganizationProfile } from "@/lib/interview/results-cohort";
 
 /**
  * /reports reads two existing endpoints, unchanged:
@@ -28,10 +29,11 @@ async function getJson(url: string) {
   return { ok: response.ok, body };
 }
 
-export async function loadReports(): Promise<ReportsData> {
+export async function loadReports(options: { memoryOnly?: boolean } = {}): Promise<ReportsData> {
+  const query = options.memoryOnly ? "?source=memory" : "";
   const [historyRes, pendingRes] = await Promise.all([
-    getJson(API.reports),
-    getJson(API.pendingReport).catch(() => null),
+    getJson(`${API.reports}${query}`),
+    getJson(`${API.pendingReport}${query}`).catch(() => null),
   ]);
 
   if (!historyRes.ok || !historyRes.body?.ok || !Array.isArray(historyRes.body.data)) {
@@ -48,6 +50,7 @@ export async function loadReports(): Promise<ReportsData> {
           role: pending.role,
           company: companyLabel(pending.company, pending.customCompanyName),
           createdAt: pending.createdAt,
+          organizationProfile: parseOrganizationProfile(pending.organizationProfile),
         }
       : null,
   };

@@ -11,6 +11,7 @@ import { Select } from "@/components/ui/input";
 import { ROUTES, routeTo } from "@/lib/utils/constants";
 import { ALL_INTERVIEW_TYPES, interviewTypeOptions, matchesInterviewType, normalizeInterviewType, UNRECORDED_INTERVIEW_TYPE, type InterviewType } from "@/lib/utils/interview-type";
 import { cn } from "@/lib/utils";
+import { comparableScores, organizationLabel, reportCohort, type OrganizationProfile } from "@/lib/interview/results-cohort";
 import type { Report } from "@/types";
 import {
   ACTIVE_STATUS_LABEL,
@@ -150,22 +151,24 @@ export function ActiveInterviewBanner({ active }: { active: { interviewId: strin
 /* ── Summary (only real, report-derived numbers) ────────────────────────── */
 
 export function SummaryStats({ reports }: { reports: Report[] }) {
-  const scores = reports.map((report) => report.evaluation.overallScore);
-  const average = Math.round(scores.reduce((sum, score) => sum + score, 0) / scores.length);
+  const comparable = comparableScores(reports.map((report) => ({ score: report.evaluation.overallScore, cohort: reportCohort(report) })));
+  const scores = comparable?.scores ?? [];
+  const average = scores.length >= 2 ? Math.round(scores.reduce((sum, score) => sum + score, 0) / scores.length) : null;
   const latest = scores[0];
   const change = scores.length > 1 ? scores[0] - scores[1] : null;
 
   return (
     <Panel>
+      {comparable && <p className="border-b border-line-subtle px-5 py-2 text-small text-fg-muted">Score group · {comparable.cohort.label}</p>}
       <dl className="grid grid-cols-1 divide-y divide-line-subtle sm:grid-cols-3 sm:divide-x sm:divide-y-0">
         <Stat label="Reports">
           <span className="font-data text-metric-sm text-fg tabular-nums">{reports.length}</span>
         </Stat>
         <Stat label="Average score">
-          <Score value={average} size="lg" />
+          {average === null ? <span className="text-small text-fg-muted">Needs 2 comparable scores</span> : <Score value={average} size="lg" />}
         </Stat>
         <Stat
-          label="Latest score"
+          label="Latest score in group"
           note={
             change === null ? null : (
               <span className={cn("font-data tabular-nums", change > 0 ? "text-success" : "text-fg-muted")}>
@@ -175,7 +178,7 @@ export function SummaryStats({ reports }: { reports: Report[] }) {
             )
           }
         >
-          <Score value={latest} size="lg" />
+          {latest === undefined ? <span className="text-small text-fg-muted">No comparable scores</span> : <Score value={latest} size="lg" />}
         </Stat>
       </dl>
     </Panel>
@@ -216,6 +219,8 @@ interface HistoryRow {
   status: RowStatus;
   date: string;
   score: number | null;
+  organizationProfile?: OrganizationProfile;
+  hybrid?: boolean;
 }
 
 /** Finished reports (newest first) plus the report still being generated, if it isn't one of them. */
@@ -231,6 +236,8 @@ function toRows(reports: Report[], pending: PendingReport | null): HistoryRow[] 
       status: "ready",
       date: context?.endedAt ?? report.createdAt,
       score: report.evaluation.overallScore,
+      organizationProfile: context?.organizationProfile,
+      hybrid: Boolean(report.evaluation.assessment),
     };
   });
   if (pending && !reports.some((report) => report.interviewId === pending.interviewId)) {
@@ -243,6 +250,7 @@ function toRows(reports: Report[], pending: PendingReport | null): HistoryRow[] 
       status: "processing",
       date: pending.createdAt,
       score: null,
+      organizationProfile: pending.organizationProfile,
     });
   }
   return rows;
@@ -327,17 +335,19 @@ export function RecentInterviews({ reports, pending }: { reports: Report[]; pend
                   title={row.title}
                   meta={
                     <>
-                      {[row.type?.label, row.level].filter(Boolean).join(" · ")}
-                      {(row.type || row.level) && " · "}
+                      {[organizationLabel(row.organizationProfile), row.type?.label, row.level].filter(Boolean).join(" · ")}
+                      {(row.organizationProfile || row.type || row.level) && " · "}
                       <DateText iso={row.date} />
                     </>
                   }
                 />
-                {row.status === "processing" || row.score === null ? (
+                {row.status === "processing" ? (
                   <Badge tone="neutral" className="shrink-0">
                     <LoaderCircle aria-hidden strokeWidth={2} className="motion-safe:animate-spin" />
                     {STATUS_LABEL.processing}
                   </Badge>
+                ) : row.score === null ? (
+                  <span className="shrink-0 text-small text-fg-muted">{row.hybrid ? "Insufficient evidence" : "No score"}</span>
                 ) : (
                   <span className="flex shrink-0 items-center gap-4">
                     <span className="hidden w-24 sm:block" aria-hidden>

@@ -1,13 +1,15 @@
 import "server-only";
 
-import { InterviewStatus } from "@prisma/client";
+import { InterviewStatus, type Prisma } from "@prisma/client";
 
 import { prisma } from "@/lib/db";
+import { hasHybridVoicePlan, type HybridAnswerStatus } from "../lib/interview/hybrid-voice";
 
 type StoredAnswer = {
   sequence: number;
   transcript: string;
   duration: number;
+  status?: HybridAnswerStatus;
 };
 
 type StoredAnswersBlob = {
@@ -44,6 +46,7 @@ function normalizeAnswers(raw: unknown): StoredAnswer[] {
       sequence: answer.sequence,
       transcript: String(answer.transcript ?? ""),
       duration: Number(answer.duration ?? 0),
+      ...(answer.status && { status: answer.status }),
     }))
     .sort((left, right) => left.sequence - right.sequence);
 }
@@ -65,65 +68,54 @@ function upsertAnswerEntry(
   return answers.sort((left, right) => left.sequence - right.sequence);
 }
 
+export async function readLockedInterviewAnswers(tx: Prisma.TransactionClient, interviewId: string) {
+  const existing = await tx.answer.findUnique({ where: { interviewId }, select: { answers: true } });
+  return normalizeAnswers(existing?.answers);
+}
+
+export async function saveLockedInterviewAnswer(
+  tx: Prisma.TransactionClient,
+  input: SaveInterviewAnswerInput,
+  interview: { status: string; startedAt: Date | null },
+  answers: StoredAnswer[],
+  status?: HybridAnswerStatus,
+) {
+  const { interviewId, userId, sequence, transcript, duration } = input;
+  const nextAnswers = upsertAnswerEntry(answers, { sequence, transcript, duration, ...(status && { status }) });
+  await tx.answer.upsert({
+    where: { interviewId },
+    create: { interviewId, userId, answers: { answers: nextAnswers } },
+    update: { userId, answers: { answers: nextAnswers } },
+  });
+  await tx.interview.update({
+    where: { id: interviewId },
+    data: {
+      status: interview.status === InterviewStatus.COMPLETED ? InterviewStatus.COMPLETED : InterviewStatus.ONGOING,
+      startedAt: interview.startedAt ?? (status === "time_limit" ? null : new Date()),
+    },
+  });
+  return { interviewId, sequence, answers: nextAnswers };
+}
+
 export async function saveInterviewAnswer(
   input: SaveInterviewAnswerInput
 ): Promise<SaveInterviewAnswerResult> {
-  const sequence = input.sequence;
-
   return prisma.$transaction(async (tx) => {
     // 1. Serialize concurrent requests by taking a row-level lock on the Interview.
     // This strictly prevents the read-modify-write race condition for answers.
     const lockedInterview = await tx.$queryRaw<
-      { id: string; status: string; startedAt: Date | null }[]
-    >`SELECT id, status, "startedAt" FROM "Interview" WHERE id = ${input.interviewId} AND "userId" = ${input.userId} FOR UPDATE`;
+      { id: string; status: string; startedAt: Date | null; questions: Prisma.JsonValue }[]
+    >`SELECT id, status, "startedAt", "questions" FROM "Interview" WHERE id = ${input.interviewId} AND "userId" = ${input.userId} FOR UPDATE`;
 
     if (!lockedInterview || lockedInterview.length === 0) {
       throw new Error("INTERVIEW_NOT_FOUND");
     }
 
     const interview = lockedInterview[0];
+    if (hasHybridVoicePlan(interview.questions)) throw new Error("HYBRID_VOICE_VERSION_REQUIRED");
 
-    const existingAnswer = await tx.answer.findUnique({
-      where: { interviewId: input.interviewId },
-      select: { id: true, answers: true },
-    });
-
-    const answers = normalizeAnswers(existingAnswer?.answers);
-    const nextAnswers = upsertAnswerEntry(answers, {
-      sequence,
-      transcript: input.transcript,
-      duration: input.duration,
-    });
-
-    await tx.answer.upsert({
-      where: { interviewId: input.interviewId },
-      create: {
-        interviewId: input.interviewId,
-        userId: input.userId,
-        answers: { answers: nextAnswers },
-      },
-      update: {
-        userId: input.userId,
-        answers: { answers: nextAnswers },
-      },
-    });
-
-    await tx.interview.update({
-      where: { id: input.interviewId },
-      data: {
-        status:
-          interview.status === InterviewStatus.COMPLETED
-            ? InterviewStatus.COMPLETED
-            : InterviewStatus.ONGOING,
-        startedAt: interview.startedAt ?? new Date(),
-      },
-    });
-
-    return {
-      interviewId: input.interviewId,
-      sequence,
-      answers: nextAnswers,
-    };
+    const answers = await readLockedInterviewAnswers(tx, input.interviewId);
+    return saveLockedInterviewAnswer(tx, input, interview, answers);
   });
 
 }

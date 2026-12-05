@@ -10,7 +10,7 @@ import { ROUTES } from "@/lib/utils/constants";
 import { UNRECORDED_INTERVIEW_TYPE } from "@/lib/utils/interview-type";
 import { cn } from "@/lib/utils";
 import { useSettingsStore } from "@/store/useSettingsStore";
-import { DEFAULT_VIEW, displayScore, meterWidth, viewQuery } from "@/app/(app)/reports/_components/reports-list";
+import { displayScore, meterWidth } from "@/app/(app)/reports/_components/reports-list";
 import { categoryAverages, scoreStats, weeklyCounts, type AnalyticsRow, type TypeGroup } from "./analytics-data";
 import { DateText, ScoreTrend, WeeklyColumns } from "./Charts";
 
@@ -69,16 +69,16 @@ function signed(points: number) {
   return value > 0 ? `+${value}` : value < 0 ? `−${Math.abs(value)}` : "±0";
 }
 
-export function TypeSection({ group }: { group: TypeGroup }) {
+export function TypeSection({ group, reportsHref }: { group: TypeGroup; reportsHref: string }) {
   const headingId = useId();
   const title = group.type.label;
   const missingType = group.type.key === UNRECORDED_INTERVIEW_TYPE.key;
-  const stats = scoreStats(group.rows);
-  const categories = categoryAverages(group.rows);
+  const hybrid = group.cohort?.kind === "hybrid";
+  const stats = (hybrid && group.rows.length < 2) || missingType ? null : scoreStats(group.rows);
+  const categories = categoryAverages(group.rows).filter((category) => !hybrid || category.count >= 2);
   // One sample size for the heading when every category has it; otherwise each row shows its own.
   const sameCount = categories.every((category) => category.count === categories[0]?.count) ? (categories[0]?.count ?? null) : null;
   const trend = group.rows.flatMap((row) => (row.overall !== null ? [{ date: row.date, score: row.overall, level: row.level, title: row.title }] : []));
-  const reportsHref = `${ROUTES.reports}${viewQuery({ ...DEFAULT_VIEW, type: group.type.key })}`;
 
   return (
     <Panel aria-labelledby={headingId}>
@@ -96,6 +96,7 @@ export function TypeSection({ group }: { group: TypeGroup }) {
               </>
             )}
           </p>
+          {group.cohort?.detail && <p className="mt-1 text-small text-fg-muted">{group.cohort.detail}</p>}
           {group.levels.length > 1 && (
             <p className="mt-1 text-small text-fg-muted">
               {`Includes ${group.levels.join(", ")} interviews, so scores aren't all at the same level.`}
@@ -112,7 +113,9 @@ export function TypeSection({ group }: { group: TypeGroup }) {
       </div>
 
       {!stats ? (
-        <p className="px-5 py-6 text-small text-fg-muted sm:px-6">These reports don&apos;t have an overall score.</p>
+        <p className="px-5 py-6 text-small text-fg-muted sm:px-6">
+          {hybrid ? "A trend needs two scored interviews with the same assessment scope." : missingType ? "Interview type is needed to compare these scores." : "These reports don’t have an overall score."}
+        </p>
       ) : (
         <>
           {/* Hairlines: 2 x 2 on small screens, one row of 4 from sm. */}
@@ -175,7 +178,8 @@ export function TypeSection({ group }: { group: TypeGroup }) {
                   ))}
                 </ul>
                 <p className="mt-3 text-label text-fg-subtle">
-                  Every category is rated in every interview, whatever its type, so some may matter less for {missingType ? "these" : title.toLowerCase()} interviews.
+                  {hybrid ? "Averages use assessed scores within this group." :
+                    `Every category is rated in every interview, whatever its type, so some may matter less for ${title.toLowerCase()} interviews.`}
                 </p>
               </div>
             )}

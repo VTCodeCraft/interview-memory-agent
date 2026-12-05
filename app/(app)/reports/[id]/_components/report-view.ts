@@ -1,14 +1,13 @@
 import type { Evaluation } from "@/types";
 import type { InterviewReportView } from "@/services/report.service";
+import type { AssessmentTurn } from "../../../../../lib/interview/report-assessment";
 
 /**
  * View logic for /reports/[id]. Pure (type-only imports) so it runs under
  * Vitest without path aliases. It only reshapes what getInterviewReportView
  * returns; nothing is estimated or filled in.
  *
- * Not shown because it never reaches this page: per-question feedback (always
- * empty, FDI-028), historical progress (not stored, FDI-030) and an interview
- * duration (startedAt is the first saved answer, FDI-026).
+ * Legacy reports retain their original score and feedback presentation.
  */
 
 /* ── Scores ─────────────────────────────────────────────────────────────── */
@@ -35,6 +34,19 @@ export function categoryScores(evaluation: Evaluation | undefined) {
   if (!evaluation) return [];
   return CATEGORIES.flatMap(({ key, label }) => (finite(evaluation[key]) ? [{ key, label, score: evaluation[key] }] : []));
 }
+
+export function unassessedCategories(evaluation: Evaluation) {
+  return evaluation.assessment ? CATEGORIES.filter(({ key }) => evaluation[key] === null) : [];
+}
+
+export const ASSESSMENT_STATUS_LABELS: Record<AssessmentTurn["status"], string> = {
+  assessed: "Assessed",
+  insufficient_evidence: "Insufficient evidence",
+  skipped: "Skipped",
+  no_response: "No recorded answer",
+  time_limit: "Time limit reached",
+  not_asked: "Not asked",
+};
 
 /* ── Written feedback ───────────────────────────────────────────────────── */
 

@@ -2,10 +2,13 @@ import { describe, expect, it } from "vitest";
 
 import type { Report } from "@/types";
 import { normalizeInterviewType, UNRECORDED_INTERVIEW_TYPE } from "../../../../lib/utils/interview-type";
-import { DEFAULT_VIEW, effectiveView, filterRows, parseView, toRows, viewQuery } from "../../reports/_components/reports-list";
+import { ALL_ORGANIZATIONS, matchesOrganization, organizationOptions, readReportOrganizationScope } from "../../../../lib/interview/results-cohort";
+import { DEFAULT_VIEW, effectiveView, filterRows, parseView, summarize, toRows, viewQuery } from "../../reports/_components/reports-list";
 import {
   categoryAverages,
   groupByType,
+  groupHybridCohorts,
+  groupReportsQuery,
   scoreStats,
   toAnalyticsRows,
   weekStart,
@@ -90,13 +93,67 @@ describe("Analytics links to Reports", () => {
     ]);
     expect(groups.reduce((sum, group) => sum + group.rows.length, 0)).toBe(reports.length);
     for (const group of groups) {
-      const query = viewQuery({ ...DEFAULT_VIEW, type: group.type.key });
+      const query = groupReportsQuery(group, ALL_ORGANIZATIONS);
       const view = effectiveView(parseView(new URLSearchParams(query)), reportRows);
       expect(view.type).toBe(group.type.key);
       expect(filterRows(reportRows, view).map((match) => match.interviewId).sort()).toEqual(
         group.rows.map((match) => match.interviewId).sort(),
       );
     }
+  });
+});
+
+describe("comparable hybrid reports", () => {
+  function hybrid(id: string, scope: Partial<NonNullable<Report["interviewContext"]>> = {}, skills = ["HTTP", "Caching"]): Report {
+    const item = report(id);
+    return {
+      ...item,
+      interviewContext: { ...item.interviewContext!, organizationProfile: "STARTUP", experienceBand: "intermediate", strategyVersion: "v1", ...scope },
+      evaluation: { ...item.evaluation, assessment: { version: 2, turns: skills.map((skill, index) => ({
+        skill, sequence: index + 1, category: "Development", question: "What did you change?", status: "assessed", score: 70, feedback: "Explained the change.",
+      })) } },
+    };
+  }
+
+  it("groups only matching scope and links Reports to exactly those interviews", () => {
+    const reports = [hybrid("first"), hybrid("second", {}, [" caching ", "HTTP"]), hybrid("organization", { organizationProfile: "MNC" }),
+      hybrid("strategy", { strategyVersion: "v2" }), hybrid("difficulty", { difficulty: "HARD" }), hybrid("role", { role: "Backend Engineer" }),
+      hybrid("experience", { experienceBand: "early-career" }), hybrid("other-skills", {}, ["HTTP", "React"]),
+      hybrid("missing-organization", { organizationProfile: undefined }), report("legacy")];
+    const rows = toAnalyticsRows(reports, labels);
+    const groups = groupHybridCohorts(rows);
+    expect(groups).toHaveLength(7);
+    expect(groups[0].rows.map((item) => item.interviewId)).toEqual(["first", "second"]);
+    expect(scoreStats(groups[0].rows)?.average).toBe(70);
+    const query = groupReportsQuery(groups[0], ALL_ORGANIZATIONS);
+    expect(query).toBe("?org=STARTUP&cohort=first");
+    const reportRows = toRows(reports, null, labels);
+    const view = effectiveView(parseView(new URLSearchParams(query)), reportRows);
+    const exact = filterRows(reportRows, view);
+    expect(exact.map((item) => item.interviewId)).toEqual(["first", "second"]);
+    expect(summarize(exact)?.average).toBe(70);
+    expect(summarize(reportRows)).toBeNull();
+    expect(filterRows(reportRows, parseView(new URLSearchParams(viewQuery({ ...DEFAULT_VIEW, type: "technical" })))).map((item) => item.interviewId)).toContain("legacy");
+    const legacyLink = groupReportsQuery(groupByType(rows)[0], ALL_ORGANIZATIONS);
+    expect(filterRows(reportRows, parseView(new URLSearchParams(legacyLink))).map((item) => item.interviewId)).toEqual(["legacy"]);
+  });
+
+  it("accepts explicit organizations and leaves company-only interviews unrecorded", () => {
+    expect(readReportOrganizationScope({ companyType: "STARTUP", company: "Example", voicePlan: {} })).toBeUndefined();
+    expect(readReportOrganizationScope({ voicePlan: { organizationProfile: "MID_SCALE", experienceBand: " intermediate " } })).toMatchObject({ organizationProfile: "MID_SCALE", experienceBand: "intermediate" });
+    expect(organizationOptions(["STARTUP", "STARTUP", "MNC", undefined])).toEqual([
+      { key: "STARTUP", label: "Startup", count: 2 }, { key: "MNC", label: "MNC", count: 1 }, { key: "unrecorded", label: "Organization not recorded", count: 1 },
+    ]);
+    expect(matchesOrganization(undefined, "unrecorded")).toBe(true);
+    expect(matchesOrganization(undefined, "STARTUP")).toBe(false);
+  });
+
+  it("keeps an unsupported assessment version out of legacy score groups", () => {
+    const item = report("future");
+    const rows = toAnalyticsRows([{ ...item, evaluation: { ...item.evaluation, assessmentVersion: 3 } }], labels);
+    expect(rows).toHaveLength(1);
+    expect(groupByType(rows)).toEqual([]);
+    expect(groupHybridCohorts(rows)).toEqual([]);
   });
 });
 

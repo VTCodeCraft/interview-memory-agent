@@ -1,10 +1,13 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
 import { RotateCw } from "lucide-react";
 
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { OrganizationFilter } from "@/components/interview/OrganizationFilter";
+import { useOrganizationFilter } from "@/hooks/useOrganizationFilter";
+import { matchesOrganization } from "@/lib/interview/results-cohort";
 import { loadReports, type ReportsData } from "@/app/(app)/reports/_components/reports-data";
 import { HowMemoryWorks, MemoryHeader, MemorySkeleton, MemorySources, NoMemoryYet } from "./_components/MemorySections";
 
@@ -21,12 +24,17 @@ type LoadState = { status: "loading" } | { status: "error" } | { status: "ready"
  *   GET /api/interview/pending-report  a report still being prepared (optional)
  */
 export default function MemoryPage() {
+  return <Suspense fallback={<MemorySkeleton />}><MemoryContent /></Suspense>;
+}
+
+function MemoryContent() {
   const [state, setState] = useState<LoadState>({ status: "loading" });
   const [attempt, setAttempt] = useState(0);
+  const [organization, setOrganization] = useOrganizationFilter();
 
   useEffect(() => {
     let cancelled = false;
-    loadReports().then(
+    loadReports({ memoryOnly: true }).then(
       (data) => {
         if (!cancelled) setState({ status: "ready", data });
       },
@@ -40,11 +48,15 @@ export default function MemoryPage() {
     };
   }, [attempt]);
 
+  const data = state.status === "ready" ? state.data : null;
+  const reports = data?.reports.filter((report) => matchesOrganization(report.interviewContext?.organizationProfile, organization)) ?? [];
+  const pending = data?.pending && matchesOrganization(data.pending.organizationProfile, organization) ? data.pending : null;
   return (
     <div className="ds-page flex-1">
       <main className="ds-container pt-8 pb-16 sm:pt-10 lg:pt-12 lg:pb-24">
         <div className="flex flex-col gap-8">
           <MemoryHeader />
+          {data && <OrganizationFilter organizations={[...data.reports.map((report) => report.interviewContext?.organizationProfile), ...(data.pending ? [data.pending.organizationProfile] : [])]} value={organization} onChange={setOrganization} />}
           <div className="grid gap-6 lg:grid-cols-12 lg:gap-8">
             <div className="min-w-0 lg:col-span-8">
               {state.status === "loading" && <MemorySkeleton />}
@@ -69,11 +81,13 @@ export default function MemoryPage() {
                   The details on this page come from your reports. Check your connection and try again.
                 </Alert>
               )}
-              {state.status === "ready" &&
-                (state.data.reports.length > 0 ? (
-                  <MemorySources reports={state.data.reports} pending={state.data.pending} />
+              {data &&
+                (reports.length > 0 ? (
+                  <MemorySources reports={reports} pending={pending} />
+                ) : !pending && (data.reports.length > 0 || data.pending) ? (
+                  <p className="text-small text-fg-muted">No memory sources match this organization.</p>
                 ) : (
-                  <NoMemoryYet pending={state.data.pending} />
+                  <NoMemoryYet pending={pending} />
                 ))}
             </div>
             <aside aria-label="About interview memory" className="min-w-0 lg:col-span-4">

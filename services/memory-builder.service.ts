@@ -1,4 +1,5 @@
 import type { Evaluation, Report } from "@/types";
+import { assessedFindingKind, readReportAssessment } from "../lib/interview/report-assessment";
 
 type Nullable<T> = T | null | undefined;
 
@@ -11,7 +12,7 @@ type ScoreKey =
   | "confidenceScore";
 
 type ReportEvaluation = Partial<Pick<Evaluation, ScoreKey>> &
-  Partial<Pick<Evaluation, "strengths" | "weaknesses" | "missingTopics" | "recommendations" | "createdAt">>;
+  Partial<Pick<Evaluation, "assessment" | "strengths" | "weaknesses" | "missingTopics" | "recommendations" | "createdAt">>;
 
 type ReportInterviewMetadata = {
   userId?: Nullable<string>;
@@ -21,7 +22,7 @@ type ReportInterviewMetadata = {
   interviewType?: Nullable<string>;
 };
 
-export type MemoryBuilderReport = Partial<Report> &
+export type MemoryBuilderReport = Omit<Partial<Report>, "createdAt" | "evaluation"> &
   Partial<Record<ScoreKey, Nullable<number>>> & {
     strengths?: Nullable<string[]>;
     weaknesses?: Nullable<string[]>;
@@ -60,7 +61,24 @@ export type InterviewSemanticMemory = {
    * can surface longitudinal patterns.
    */
   historicalTrend?: string | null;
+  assessmentVersion?: 2;
+  assessedFindings?: AssessedMemoryFinding[];
 };
+
+export type AssessedMemoryFinding = {
+  sequence: number;
+  category: string;
+  skill: string;
+  kind: "strength" | "practice" | "observation";
+  feedback: string;
+};
+
+export function assessedMemoryFindings(value: unknown): AssessedMemoryFinding[] {
+  return readReportAssessment(value)?.turns.flatMap((turn) => turn.status === "assessed" ? [{
+    sequence: turn.sequence, category: turn.category, skill: turn.skill,
+    kind: assessedFindingKind(turn.score), feedback: turn.feedback,
+  }] : []) ?? [];
+}
 
 function asCleanString(value: Nullable<string>): string | null {
   const cleaned = value?.trim();
@@ -175,11 +193,12 @@ export function buildMemory(
   report: MemoryBuilderReport,
   options?: { historicalTrend?: string | null },
 ): InterviewSemanticMemory {
-  const scores = buildScoreMemory(report);
-  const strengths = buildStrengthMemory(report);
-  const weaknesses = buildWeaknessMemory(report);
-  const missingTopics = buildMissingTopicMemory(report);
-  const recommendations = buildRecommendationMemory(report);
+  const assessment = report.evaluation?.assessment;
+  const hybrid = assessment !== undefined;
+  const assessedFindings = assessedMemoryFindings(assessment);
+  const summaries = (kind: AssessedMemoryFinding["kind"]) => uniqueCleanStrings(assessedFindings.flatMap((finding) =>
+    finding.kind === kind ? [`${finding.skill} — ${finding.feedback}`] : [],
+  ));
 
   const memoryWithoutSummary: Omit<InterviewSemanticMemory, "summary" | "historicalTrend"> = {
     userId: asCleanString(report.userId) ?? asCleanString(report.interview?.userId),
@@ -188,18 +207,19 @@ export function buildMemory(
       asCleanString(report.interview?.customCompanyName) ?? asCleanString(report.interview?.company),
     role: asCleanString(report.interview?.role),
     interviewType: asCleanString(report.interview?.interviewType),
-    scores,
-    strengths,
-    weaknesses,
-    missingTopics,
-    recommendations,
+    scores: buildScoreMemory(hybrid ? {} : report),
+    strengths: hybrid ? summaries("strength") : buildStrengthMemory(report),
+    weaknesses: hybrid ? summaries("practice") : buildWeaknessMemory(report),
+    missingTopics: hybrid ? [] : buildMissingTopicMemory(report),
+    recommendations: hybrid ? [] : buildRecommendationMemory(report),
     createdAt: asIsoString(report.createdAt ?? report.evaluation?.createdAt),
   };
 
   return {
     ...memoryWithoutSummary,
-    summary: buildSummary(memoryWithoutSummary),
-    ...(options?.historicalTrend != null
+    summary: hybrid ? null : buildSummary(memoryWithoutSummary),
+    ...(hybrid ? { assessmentVersion: 2, assessedFindings } : {}),
+    ...(!hybrid && options?.historicalTrend != null
       ? { historicalTrend: options.historicalTrend }
       : {}),
   };

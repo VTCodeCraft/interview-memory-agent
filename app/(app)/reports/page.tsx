@@ -102,7 +102,7 @@ function ReportsContent() {
 
   const active = effectiveView(view, rows);
   const matches = sortRows(filterRows(rows, active), active.sort);
-  const summary = summarize(rows);
+  const summary = summarize(matches);
 
   const change = (next: ReportsView) => {
     setView(next);

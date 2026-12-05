@@ -16,22 +16,18 @@ export async function GET(request: Request) {
     // Find ONGOING or READY interviews not updated in the last 60 minutes
     const staleThreshold = new Date(Date.now() - 60 * 60 * 1000);
 
-    const abandoned = await prisma.interview.findMany({
+    const abandoned = await prisma.interview.updateManyAndReturn({
       where: {
         status: { in: [InterviewStatus.ONGOING, InterviewStatus.READY] },
         updatedAt: { lt: staleThreshold },
       },
+      data: { status: InterviewStatus.FAILED },
       select: { id: true },
     });
 
     if (abandoned.length === 0) {
       return NextResponse.json({ success: true, cleanedUp: 0 });
     }
-
-    await prisma.interview.updateMany({
-      where: { id: { in: abandoned.map((i) => i.id) } },
-      data: { status: InterviewStatus.FAILED },
-    });
 
     // We can safely Promise.all here because abandoned interviews per hour should be very low
     await Promise.all(

@@ -4,8 +4,7 @@
  * Phase 7 – Cognee Memory Lifecycle.
  *
  * Permanently removes all Cognee memories for the authenticated user.
- * This is called during account deletion workflows. It should NOT be
- * called for normal interview cancellation or individual report deletion.
+ * Used by the authenticated profile's memory reset action.
  *
  * Request body:
  *   { "userId": "<internal app userId>" }
@@ -26,7 +25,7 @@ import { auth } from "@clerk/nextjs/server";
 import { z } from "zod";
 import { prisma } from "@/lib/db/prisma";
 import { ok, fail, errorResponse } from "@/lib/utils/api";
-import { forget } from "@/services/cognee.service";
+import { resetInterviewMemory } from "@/services/memory.service";
 
 const bodySchema = z.object({
   userId: z.string().min(1, "userId is required"),
@@ -39,7 +38,7 @@ export async function DELETE(request: NextRequest) {
       return NextResponse.json(fail("unauthorized"), { status: 401 });
     }
 
-    const body = (await request.json()) as unknown;
+    const body: unknown = await request.json().catch(() => null);
     const parsed = bodySchema.safeParse(body);
     if (!parsed.success) {
       return NextResponse.json(fail("userId required"), { status: 400 });
@@ -63,7 +62,7 @@ export async function DELETE(request: NextRequest) {
 
     console.log("[Cognee] forget() requested", { userId });
 
-    const result = await forget(userId);
+    const result = await resetInterviewMemory(userId);
 
     console.log("[Cognee] forget() completed", {
       userId,

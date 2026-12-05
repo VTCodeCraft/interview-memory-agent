@@ -9,14 +9,17 @@ import { cn } from "@/lib/utils";
 import type { Report } from "@/types";
 import { companyLabel, dateParts, levelLabel } from "@/app/(app)/interviews/_components/dashboard-data";
 import { normalizeInterviewType, UNRECORDED_INTERVIEW_TYPE } from "@/lib/utils/interview-type";
+import { organizationLabel } from "@/lib/interview/results-cohort";
 import { displayScore, meterWidth } from "@/app/(app)/reports/_components/reports-list";
 import RefreshReportButton from "../RefreshReportButton";
 import {
   categoryScores,
+  ASSESSMENT_STATUS_LABELS,
   feedbackSections,
   interviewTitle,
   overallScore,
   stateContent,
+  unassessedCategories,
   type FeedbackKey,
   type PendingView,
 } from "./report-view";
@@ -74,6 +77,7 @@ export function ReadyReport({ report }: { report: Report }) {
   const context = report.interviewContext;
   const meta = [
     companyLabel(context?.company, context?.customCompanyName),
+    organizationLabel(context?.organizationProfile),
     (normalizeInterviewType(context?.interviewType) ?? UNRECORDED_INTERVIEW_TYPE).label,
     levelLabel(context?.difficulty),
   ].filter(Boolean);
@@ -95,8 +99,9 @@ export function ReadyReport({ report }: { report: Report }) {
         <div className="lg:col-span-4">
           <ScorePanel report={report} />
         </div>
-        <div className="min-w-0 lg:col-span-8">
+        <div className="flex min-w-0 flex-col gap-6 lg:col-span-8">
           <FeedbackPanel report={report} />
+          {report.evaluation.assessment && <AssessmentCoveragePanel assessment={report.evaluation.assessment} />}
         </div>
       </div>
     </div>
@@ -106,6 +111,8 @@ export function ReadyReport({ report }: { report: Report }) {
 function ScorePanel({ report }: { report: Report }) {
   const overall = overallScore(report.evaluation);
   const categories = categoryScores(report.evaluation);
+  const unassessed = unassessedCategories(report.evaluation);
+  const hybrid = Boolean(report.evaluation.assessment);
 
   return (
     <section
@@ -128,19 +135,21 @@ function ScorePanel({ report }: { report: Report }) {
             <Meter score={overall} className="mt-4 h-1.5" />
           </>
         ) : (
-          <p className="mt-2 text-body text-fg-muted">This report has no overall score.</p>
+          <p className="mt-2 text-body text-fg-muted">
+            {hybrid ? "Insufficient evidence for an overall score. At least two distinct skills need assessed answers." : "This report has no overall score."}
+          </p>
         )}
-        <p className="mt-4 text-small text-fg-muted">Scored by an AI evaluator from your answers in this interview.</p>
+        <p className="mt-4 text-small text-fg-muted">{hybrid ? "Scores use assessed answers from this interview." : "Scored by an AI evaluator from your answers in this interview."}</p>
       </div>
 
-      {categories.length > 0 && (
+      {(categories.length > 0 || unassessed.length > 0) && (
         <div className="border-t border-line-subtle px-5 py-5 sm:px-6">
           {/* Not "breakdown": the overall score is rated on its own, not computed from these. */}
           <h3 id="category-title" className="text-label font-semibold text-fg-muted">
             Category scores
           </h3>
           {/* FDI-031: every category is rated whatever the interview type, so say so. */}
-          <p className="mt-1 text-label text-fg-subtle">Rated on their own, whatever the interview type.</p>
+          {!hybrid && <p className="mt-1 text-label text-fg-subtle">Rated on their own, whatever the interview type.</p>}
           {/* Two or three columns while the panel is full width; one in the desktop sidebar. */}
           <ul role="list" aria-labelledby="category-title" className="mt-3 grid gap-x-6 gap-y-3.5 min-[360px]:grid-cols-2 sm:grid-cols-3 lg:grid-cols-1">
             {categories.map((category) => (
@@ -155,9 +164,38 @@ function ScorePanel({ report }: { report: Report }) {
                 <Meter score={category.score} className="mt-1.5 h-1" />
               </li>
             ))}
+            {unassessed.map((category) => (
+              <li key={category.key} className="flex items-baseline justify-between gap-3 text-small">
+                <span className="text-fg">{category.label}</span>
+                <span className="text-fg-muted">Not assessed</span>
+              </li>
+            ))}
           </ul>
         </div>
       )}
+    </section>
+  );
+}
+
+function AssessmentCoveragePanel({ assessment }: { assessment: NonNullable<Report["evaluation"]["assessment"]> }) {
+  return (
+    <section aria-labelledby="coverage-title" className="ds-surface rounded-card">
+      <h2 id="coverage-title" className="border-b border-line-subtle px-5 py-4 text-subheading text-fg sm:px-6">Assessment coverage</h2>
+      <ol className="divide-y divide-line-subtle">
+        {assessment.turns.map((turn) => (
+          <li key={turn.sequence} className="space-y-2 px-5 py-4 sm:px-6">
+            <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+              <h3 className="text-small font-semibold text-fg">{turn.skill}</h3>
+              <div className="flex items-baseline gap-2">
+                <span className="text-small text-fg-muted">{ASSESSMENT_STATUS_LABELS[turn.status]}</span>
+                {turn.score !== null && <span className="font-data text-small tabular-nums text-fg">{displayScore(turn.score)}/100</span>}
+              </div>
+            </div>
+            {turn.question && <p className="text-small text-fg-muted">{turn.question}</p>}
+            {turn.feedback && <p className="text-body text-fg">{turn.feedback}</p>}
+          </li>
+        ))}
+      </ol>
     </section>
   );
 }

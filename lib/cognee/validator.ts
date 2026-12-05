@@ -70,6 +70,7 @@ export function validateMemory(
     (Array.isArray(memory.strengths) && memory.strengths.length > 0) ||
     (Array.isArray(memory.weaknesses) && memory.weaknesses.length > 0) ||
     (Array.isArray(memory.recommendations) && memory.recommendations.length > 0) ||
+    (memory.assessmentVersion === 2 && (memory.assessedFindings?.length ?? 0) > 0) ||
     (overall !== null && overall !== undefined);
 
   if (!hasContent) {

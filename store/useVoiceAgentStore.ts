@@ -1,6 +1,7 @@
 import { create } from "zustand";
 
 import type { ConversationState, ConversationTurn, TurnRole } from "@/types/voiceAgent";
+import type { HybridVoiceStage } from "@/lib/interview/hybrid-voice";
 
 interface VoiceAgentState {
   state: ConversationState;
@@ -9,10 +10,16 @@ interface VoiceAgentState {
   /** Question progress for the header (1-based current / total). */
   currentQuestion: number;
   totalQuestions: number;
+  activeQuestionText: string | null;
+  stage: HybridVoiceStage;
+  clockRemainingSeconds: number | null;
 
   setState: (state: ConversationState) => void;
   setError: (error: string | null) => void;
   setProgress: (current: number, total: number) => void;
+  setActiveQuestionText: (text: string) => void;
+  setStage: (stage: HybridVoiceStage) => void;
+  setClockRemainingSeconds: (seconds: number) => void;
   /** Append a finalized turn. */
   appendTurn: (role: TurnRole, text: string) => void;
   /**
@@ -34,11 +41,17 @@ export const useVoiceAgentStore = create<VoiceAgentState>((set) => ({
   error: null,
   currentQuestion: 0,
   totalQuestions: 0,
+  activeQuestionText: null,
+  stage: "assessment",
+  clockRemainingSeconds: null,
 
   setState: (state) => set({ state }),
   setError: (error) => set({ error, ...(error ? { state: "ERROR" as const } : {}) }),
   setProgress: (current, total) =>
     set({ currentQuestion: current, totalQuestions: total }),
+  setActiveQuestionText: (text) => set({ activeQuestionText: text }),
+  setStage: (stage) => set({ stage }),
+  setClockRemainingSeconds: (seconds) => set((state) => state.clockRemainingSeconds === seconds ? state : { clockRemainingSeconds: seconds }),
 
   appendTurn: (role, text) =>
     set((s) => ({
@@ -77,5 +90,8 @@ export const useVoiceAgentStore = create<VoiceAgentState>((set) => ({
       error: null,
       currentQuestion: 0,
       totalQuestions: 0,
+      activeQuestionText: null,
+      stage: "assessment",
+      clockRemainingSeconds: null,
     }),
 }));
