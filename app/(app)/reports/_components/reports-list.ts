@@ -1,6 +1,7 @@
 import type { Report } from "@/types";
 import type { PendingReport } from "@/app/(app)/interviews/_components/dashboard-data";
 import { ALL_INTERVIEW_TYPES, interviewTypeOptions, matchesInterviewType, normalizeInterviewType, UNRECORDED_INTERVIEW_TYPE, type InterviewType } from "../../../../lib/utils/interview-type";
+import { ALL_ORGANIZATIONS, comparableScores, matchesOrganization, parseOrganizationFilter, reportCohort, type OrganizationFilterValue, type OrganizationProfile, type ResultCohort } from "../../../../lib/interview/results-cohort";
 
 /**
  * View logic for /reports, derived from the two existing endpoints:
@@ -22,6 +23,9 @@ export interface ReportRow {
   date: string;
   /** Overall score as stored (0-100 from the evaluator); null while processing. */
   score: number | null;
+  assessmentVersion?: number;
+  organizationProfile?: OrganizationProfile;
+  cohort?: ResultCohort;
 }
 
 export interface RowLabels {
@@ -42,6 +46,9 @@ export function toRows(reports: Report[], pending: PendingReport | null, labels:
       status: "ready",
       date: context?.endedAt ?? report.createdAt,
       score: Number.isFinite(report.evaluation?.overallScore) ? report.evaluation.overallScore : null,
+      assessmentVersion: report.evaluation.assessment?.version ?? report.evaluation.assessmentVersion,
+      ...(context?.organizationProfile && { organizationProfile: context.organizationProfile }),
+      cohort: reportCohort(report),
     };
   });
   if (pending && !reports.some((report) => report.interviewId === pending.interviewId)) {
@@ -54,6 +61,7 @@ export function toRows(reports: Report[], pending: PendingReport | null, labels:
       status: "processing",
       date: pending.createdAt,
       score: null,
+      ...(pending.organizationProfile && { organizationProfile: pending.organizationProfile }),
     });
   }
   return rows;
@@ -75,6 +83,7 @@ export interface ReportSummary {
   count: number;
   average: number;
   highest: number;
+  cohortLabel: string;
 }
 
 /**
@@ -84,12 +93,14 @@ export interface ReportSummary {
  */
 export function summarize(rows: ReportRow[]): ReportSummary | null {
   const finished = rows.filter((row) => row.status === "ready");
-  const scores = finished.flatMap((row) => (row.score !== null ? [row.score] : []));
-  if (scores.length < 2) return null;
+  const comparable = comparableScores(finished);
+  if (!comparable || comparable.scores.length < 2) return null;
+  const { cohort, scores } = comparable;
   return {
     count: finished.length,
     average: displayScore(scores.reduce((sum, score) => sum + score, 0) / scores.length),
     highest: displayScore(Math.max(...scores)),
+    cohortLabel: cohort.label,
   };
 }
 
@@ -112,6 +123,8 @@ export interface ReportsView {
   type: string;
   level: string;
   sort: SortKey;
+  organization?: OrganizationFilterValue;
+  cohort?: string;
 }
 
 export const DEFAULT_VIEW: ReportsView = { q: "", type: ALL_INTERVIEW_TYPES, level: "all", sort: "newest" };
@@ -122,11 +135,15 @@ const SORT_KEYS = SORTS.map((sort) => sort.value) as string[];
 export function parseView(params: { get(name: string): string | null }): ReportsView {
   const sort = params.get("sort");
   const legacyType = params.get("type");
+  const organization = parseOrganizationFilter(params.get("org"));
+  const cohort = params.get("cohort");
   return {
     q: (params.get("q") ?? "").slice(0, 100),
     type: params.get("typeKey") || (legacyType !== ALL_INTERVIEW_TYPES ? normalizeInterviewType(legacyType)?.key : null) || ALL_INTERVIEW_TYPES,
     level: params.get("level") || "all",
     sort: sort && SORT_KEYS.includes(sort) ? (sort as SortKey) : "newest",
+    ...(organization !== ALL_ORGANIZATIONS && { organization }),
+    ...(cohort && /^[a-zA-Z0-9_-]{1,96}$/.test(cohort) && { cohort }),
   };
 }
 
@@ -136,6 +153,8 @@ export function viewQuery(view: ReportsView) {
   if (view.q.trim()) params.set("q", view.q);
   if (view.type !== ALL_INTERVIEW_TYPES) params.set("typeKey", view.type);
   if (view.level !== "all") params.set("level", view.level);
+  if (view.organization && view.organization !== ALL_ORGANIZATIONS) params.set("org", view.organization);
+  if (view.cohort) params.set("cohort", view.cohort);
   if (view.sort !== "newest") params.set("sort", view.sort);
   const query = params.toString();
   return query ? `?${query}` : "";
@@ -184,18 +203,24 @@ export function effectiveView(view: ReportsView, rows: ReportRow[]): ReportsView
     type: rows.some((row) => row.type?.key === view.type) ? view.type : ALL_INTERVIEW_TYPES,
     level: controls.level && rows.some((row) => row.level === view.level) ? view.level : "all",
     sort: rows.length > 1 ? view.sort : "newest",
+    ...(view.organization && view.organization !== ALL_ORGANIZATIONS && { organization: view.organization }),
+    ...(view.cohort && rows.some((row) => row.interviewId === view.cohort && row.cohort) && { cohort: view.cohort }),
   };
 }
 
 export function isFiltering(view: ReportsView) {
-  return view.q.trim() !== "" || view.type !== ALL_INTERVIEW_TYPES || view.level !== "all";
+  return view.q.trim() !== "" || view.type !== ALL_INTERVIEW_TYPES || view.level !== "all" ||
+    (view.organization ?? ALL_ORGANIZATIONS) !== ALL_ORGANIZATIONS || Boolean(view.cohort);
 }
 
 export function filterRows(rows: ReportRow[], view: ReportsView) {
   const words = view.q.toLowerCase().split(/\s+/).filter(Boolean);
+  const cohort = view.cohort ? rows.find((row) => row.interviewId === view.cohort)?.cohort : undefined;
   return rows.filter((row) => {
     if (!matchesInterviewType(row.type, view.type)) return false;
     if (view.level !== "all" && row.level !== view.level) return false;
+    if (!matchesOrganization(row.organizationProfile, view.organization)) return false;
+    if (cohort && row.cohort?.key !== cohort.key) return false;
     const text = row.title.toLowerCase();
     return words.every((word) => text.includes(word));
   });

@@ -30,29 +30,33 @@ function sortByDateAsc(reports: Report[]): Report[] {
 }
 
 export function scoreSeries(reports: Report[], key: ScoreKey): { date: string; value: number }[] {
-  return sortByDateAsc(reports).map((r) => ({ date: r.createdAt, value: r.evaluation[key] }));
+  return sortByDateAsc(reports).flatMap((report) => {
+    const value = comparableScore(report, key);
+    return value === null ? [] : [{ date: report.createdAt, value }];
+  });
 }
 
-export function latestAndDelta(reports: Report[], key: ScoreKey): { value: number; delta: number | null } {
-  const sorted = sortByDateAsc(reports);
-  if (sorted.length === 0) return { value: 0, delta: null };
-  const latest = sorted[sorted.length - 1];
-  const prev = sorted.length > 1 ? sorted[sorted.length - 2] : null;
-  const value = latest.evaluation[key];
-  const delta = prev ? Math.round(value - prev.evaluation[key]) : null;
-  return { value, delta };
+function comparableScore(report: Report, key: ScoreKey): number | null {
+  const value = report.evaluation[key];
+  return !report.evaluation.assessment && value !== null && Number.isFinite(value) ? value : null;
+}
+
+export function latestAndDelta(reports: Report[], key: ScoreKey): { value: number | null; delta: number | null } {
+  const scores = scoreSeries(reports, key);
+  const latest = scores.at(-1);
+  const previous = scores.at(-2);
+  return { value: latest?.value ?? null, delta: latest && previous ? Math.round(latest.value - previous.value) : null };
 }
 
 export function strongestAndWeakestCategory(
   reports: Report[]
 ): { strongest: { label: string; value: number }; weakest: { label: string; value: number } } | null {
-  const sorted = sortByDateAsc(reports);
-  if (sorted.length === 0) return null;
-  const latest = sorted[sorted.length - 1];
-  const categories = CATEGORY_KEYS.map((key) => ({
-    label: CATEGORY_LABELS[key],
-    value: latest.evaluation[key],
-  })).sort((a, b) => b.value - a.value);
+  const latest = sortByDateAsc(reports).findLast((report) => CATEGORY_KEYS.some((key) => comparableScore(report, key) !== null));
+  if (!latest) return null;
+  const categories = CATEGORY_KEYS.flatMap((key) => {
+    const value = comparableScore(latest, key);
+    return value === null ? [] : [{ label: CATEGORY_LABELS[key], value }];
+  }).sort((a, b) => b.value - a.value);
   return { strongest: categories[0], weakest: categories[categories.length - 1] };
 }
 
@@ -78,9 +82,10 @@ export function companyReadiness(reports: Report[]): { company: string; average:
   const groups = new Map<string, number[]>();
   for (const report of reports) {
     const company = report.interviewContext?.customCompanyName || report.interviewContext?.company;
-    if (!company) continue;
+    const value = comparableScore(report, "overallScore");
+    if (!company || value === null) continue;
     const scores = groups.get(company) ?? [];
-    scores.push(report.evaluation.overallScore);
+    scores.push(value);
     groups.set(company, scores);
   }
   return Array.from(groups.entries())
@@ -123,14 +128,10 @@ export function weeklySessionCount(reports: Report[]): number {
 }
 
 export function keyImprovements(reports: Report[], limit = 1): { label: string; deltaPct: number }[] {
-  if (reports.length < 2) return [];
-  const sorted = sortByDateAsc(reports);
-  const first = sorted[0];
-  const latest = sorted[sorted.length - 1];
-  return CATEGORY_KEYS.map((key) => ({
-    label: CATEGORY_LABELS[key],
-    deltaPct: Math.round(latest.evaluation[key] - first.evaluation[key]),
-  }))
+  return CATEGORY_KEYS.flatMap((key) => {
+    const scores = scoreSeries(reports, key);
+    return scores.length < 2 ? [] : [{ label: CATEGORY_LABELS[key], deltaPct: Math.round(scores[scores.length - 1].value - scores[0].value) }];
+  })
     .filter((c) => c.deltaPct > 0)
     .sort((a, b) => b.deltaPct - a.deltaPct)
     .slice(0, limit);

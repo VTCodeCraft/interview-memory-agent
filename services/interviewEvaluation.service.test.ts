@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { evaluateInterview } from "./interviewEvaluation.service";
+import { hybridReadyFixture } from "../lib/interview/__fixtures__/hybrid-ready";
 
 const mocks = vi.hoisted(() => ({
   findFirst: vi.fn(),
@@ -65,6 +66,33 @@ const scores = {
   questionFeedback: [],
 };
 
+const hybridFixture = hybridReadyFixture();
+const completedHybrid = {
+  ...hybridFixture,
+  questions: [
+    ...hybridFixture.questions,
+    ...hybridFixture.voicePlan.slots.map((slot, index) => ({
+      sequence: index + 2, category: slot.category, difficulty: slot.difficulty, skill: slot.skill,
+      displayQuestion: slot.backup.text, ttsTranscript: slot.backup.text, expectedDiscussion: slot.expectedDiscussion,
+    })),
+    {
+      sequence: 5, category: "Open conversation", difficulty: "EASY", origin: "conversation", scored: false,
+      displayQuestion: hybridFixture.voicePlan.conversationPrompt, ttsTranscript: hybridFixture.voicePlan.conversationPrompt, expectedDiscussion: null,
+    },
+  ],
+};
+const hybridAnswers = [
+  { sequence: 1, status: "answered", transcript: "A queue let us move the billing work out of request handling." },
+  { sequence: 2, status: "skipped", transcript: "A skipped turn should stay out." },
+  { sequence: 3, status: "time_limit", transcript: "An expired turn should stay out." },
+  { sequence: 4, status: "answered", transcript: "I alerted billing support immediately." },
+  { sequence: 5, status: "answered", transcript: "Private open conversation stays out of scoring." },
+];
+const hybridResults = [
+  { sequence: 1, status: "assessed", evidenceQuote: "move the billing work out", feedback: "Explained why decoupling helped.", score: 90, communicationScore: 72, problemSolvingScore: 90 },
+  { sequence: 4, status: "assessed", evidenceQuote: "I alerted billing support", feedback: "Named an appropriate first contact.", score: 70, communicationScore: null, problemSolvingScore: null },
+];
+
 describe("interview evaluation", () => {
   beforeEach(() => {
     vi.resetAllMocks();
@@ -110,5 +138,52 @@ describe("interview evaluation", () => {
 
     expect(mocks.geminiComplete).not.toHaveBeenCalled();
     expect(mocks.markReportGenerationStart).not.toHaveBeenCalled();
+  });
+
+  it("dispatches hybrid scoring from persisted version and sends only committed assessable turns", async () => {
+    mocks.findFirst.mockResolvedValue({ role: "Backend Engineer", questions: completedHybrid, answer: { answers: { answers: hybridAnswers } } });
+    mocks.geminiComplete.mockResolvedValueOnce({ ...scores, text: JSON.stringify({ turns: hybridResults }) });
+
+    const result = await evaluateInterview({ interviewId: "hybrid-fixture", userId: "candidate-fixture" });
+    const evidence: { sequence: number; question: string; transcript: string }[] = JSON.parse(mocks.geminiComplete.mock.calls[0][1]).turns;
+    expect(evidence.map(({ sequence }) => sequence)).toEqual([1, 4]);
+    expect(evidence[0]).toMatchObject({ question: completedHybrid.questions[0].displayQuestion, transcript: hybridAnswers[0].transcript });
+    expect(mocks.buildEvaluationPrompt).not.toHaveBeenCalled();
+    expect(mocks.recallHistoricalMemory).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ overallScore: 80, technicalScore: 90, behavioralScore: 70, communicationScore: 72, confidenceScore: null });
+    expect(result.assessment?.turns.map((turn) => turn.status)).toEqual(["assessed", "skipped", "time_limit", "assessed"]);
+  });
+
+  it("returns honest coverage without model usage when the only answer is low signal", async () => {
+    mocks.findFirst.mockResolvedValue({ role: "Backend Engineer", questions: hybridFixture, answer: {
+      answers: { answers: [{ sequence: 1, status: "answered", transcript: "Um, I don't know." }] },
+    } });
+    const result = await evaluateInterview({ interviewId: "hybrid-fixture", userId: "candidate-fixture" });
+    expect(result).toMatchObject({ overallScore: null, technicalScore: null, strengths: [], weaknesses: [] });
+    expect(result.assessment?.turns.map(({ status }) => status)).toEqual(["insufficient_evidence", "not_asked", "not_asked", "not_asked"]);
+    expect(mocks.geminiComplete).not.toHaveBeenCalled();
+    expect(mocks.markReportGenerationSuccess).toHaveBeenCalledWith("hybrid-fixture", null, expect.any(Number), expect.any(Number));
+  });
+
+  it("preserves a genuine zero for an assessed dimension but withholds overall for one assessed skill", async () => {
+    mocks.findFirst.mockResolvedValue({ role: "Backend Engineer", questions: completedHybrid, answer: { answers: { answers: hybridAnswers } } });
+    mocks.geminiComplete.mockResolvedValueOnce({ text: JSON.stringify({ turns: [
+      { ...hybridResults[0], score: 0, problemSolvingScore: null }, { sequence: 4, status: "insufficient_evidence" },
+    ] }) });
+    const result = await evaluateInterview({ interviewId: "hybrid-fixture", userId: "candidate-fixture" });
+    expect(result).toMatchObject({ overallScore: null, technicalScore: 0, behavioralScore: null, problemSolvingScore: null });
+  });
+
+  it.each([
+    [{ ...hybridResults[0], evidenceQuote: "unrelated quote" }, hybridResults[1]],
+    [{ ...hybridResults[0], score: 101 }, hybridResults[1]],
+    [hybridResults[0], hybridResults[0]],
+    [hybridResults[0], { ...hybridResults[1], sequence: 5 }],
+    [hybridResults[0], { ...hybridResults[1], problemSolvingScore: 50 }],
+  ])("rejects unsupported, fabricated or out-of-range model data %#", async (...turns) => {
+    mocks.findFirst.mockResolvedValue({ role: "Backend Engineer", questions: completedHybrid, answer: { answers: { answers: hybridAnswers } } });
+    mocks.geminiComplete.mockResolvedValueOnce({ text: JSON.stringify({ turns }) });
+    await expect(evaluateInterview({ interviewId: "hybrid-fixture", userId: "candidate-fixture" })).rejects.toThrow();
+    expect(mocks.markReportGenerationSuccess).not.toHaveBeenCalled();
   });
 });

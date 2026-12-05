@@ -13,12 +13,14 @@ import {
   AGENT_OUTPUT_SAMPLE_RATE,
   COMPLETE_ANSWER_FUNCTION,
   EXPLICIT_DONE_MS,
+  HYBRID_ANSWER_FUNCTION,
   INJECT_DELAY_MS,
   MIN_ANSWER_CHARS,
   MIN_SILENCE_BEFORE_FUNCTION_MS,
   MIN_TURN_MS,
   SILENCE_FALLBACK_MS,
   WAITING_FIRST_RESPONSE_MS,
+  buildHybridVoicePrompt,
   buildInterviewAgentSettings,
 } from "@/lib/deepgram/voice-agent/settings";
 import { useVoiceAgentStore } from "@/store/useVoiceAgentStore";
@@ -26,6 +28,9 @@ import { useInterviewStore } from "@/store/useInterviewStore";
 import { API } from "@/lib/utils/constants";
 import { FRIENDLY } from "@/lib/utils/messages";
 import type { VoiceQuestion } from "@/services/voiceInterview.service";
+import type { HybridSlotContext, HybridVoiceSnapshot, HybridVoiceStage } from "@/lib/interview/hybrid-voice";
+import { HYBRID_ANSWER_GRACE_MS, HYBRID_CLOSING_MS, voiceClockRemainingMs, type VoiceSessionClock } from "../lib/interview/voice-clock";
+import { postVoiceMutation } from "../lib/interview/voice-request";
 import {
   buildVoiceAgentTransitionLog,
   type ConversationState,
@@ -138,6 +143,8 @@ function isSkipRequest(text: string): boolean {
 interface VoiceInterviewInput {
   id: string;
   clockEnabled?: boolean;
+  voiceClock?: VoiceSessionClock | null;
+  hybridVoice?: HybridVoiceSnapshot;
   questions: { sequence: number; ttsTranscript?: string; prompt?: string }[];
 }
 
@@ -194,7 +201,10 @@ export function useVoiceAgent(): UseVoiceAgentReturn {
   const finishedRef = useRef<boolean>(false);
   const turnStartRef = useRef<number>(0);
   const lastUserSpeechAtRef = useRef<number>(0);
-  const pendingFnIdRef = useRef<string | null>(null);
+  const pendingFunctionRef = useRef<{ id: string; name: string; proposal?: unknown } | null>(null);
+  const hybridVoiceRef = useRef<HybridVoiceSnapshot | undefined>(undefined);
+  const clockRegistrationRef = useRef<Promise<boolean> | null>(null);
+  const clockTickerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   /** True once the user has spoken at least one word for the current question. */
   const userHasSpokenRef = useRef<boolean>(false);
   const expectedAgentSpeechRef = useRef<number>(0);
@@ -240,9 +250,15 @@ export function useVoiceAgent(): UseVoiceAgentReturn {
     clearAwaitTimer();
   }, [clearSilenceTimer, clearAwaitTimer]);
 
+  const clearClockTicker = useCallback(() => {
+    if (clockTickerRef.current) clearInterval(clockTickerRef.current);
+    clockTickerRef.current = null;
+  }, []);
+
   const cleanup = useCallback(() => {
     log("cleanup()");
     clearTurnTimers();
+    clearClockTicker();
     if (keepAliveRef.current) {
       clearInterval(keepAliveRef.current);
       keepAliveRef.current = null;
@@ -251,11 +267,12 @@ export function useVoiceAgent(): UseVoiceAgentReturn {
     micRef.current = null;
     playerRef.current?.dispose();
     playerRef.current = null;
-    connRef.current?.close();
+    const connection = connRef.current;
     connRef.current = null;
+    connection?.close();
     advancingRef.current = false;
     agentSpeakingRef.current = false;
-    pendingFnIdRef.current = null;
+    pendingFunctionRef.current = null;
     expectedAgentSpeechRef.current = 0;
     currentAgentSpeechAllowedRef.current = false;
     expectedAgentSpeechTextsRef.current = [];
@@ -274,7 +291,7 @@ export function useVoiceAgent(): UseVoiceAgentReturn {
       gestureHandlerRef.current = null;
     }
     setAudioBlocked(false);
-  }, [clearTurnTimers]);
+  }, [clearTurnTimers, clearClockTicker]);
 
   const stop = useCallback(() => {
     log("stop() called");
@@ -322,9 +339,8 @@ export function useVoiceAgent(): UseVoiceAgentReturn {
   );
 
   /**
-   * Speak a question verbatim by injecting it as an agent message. The Voice
-   * Agent NEVER generates the question â€” the backend supplies it and we inject
-   * the exact text. An optional `leadIn` (a brief acknowledgement +
+   * Speak the exact committed question by injecting it as an agent message.
+   * An optional `leadIn` (a brief acknowledgement +
    * "moving to the next question") is prepended for transitions between
    * questions so the agent flows straight into the next one with no frontend
    * interaction and no "Next Question" button.
@@ -354,6 +370,7 @@ export function useVoiceAgent(): UseVoiceAgentReturn {
         text.slice(0, 80) + "â€¦"
       );
       currentSequenceRef.current = question.sequence;
+      store.getState().setActiveQuestionText(text);
       answerBufferRef.current = "";
       userHasSpokenRef.current = false;
       reaskCountRef.current = 0; // fresh question â€” reset the re-ask budget.
@@ -421,49 +438,13 @@ export function useVoiceAgent(): UseVoiceAgentReturn {
     [clearTurnTimers, getCurrentQuestionText]
   );
 
-  /** End the interview: run existing evaluation pipeline, then flag report ready. */
-  const finishInterview = useCallback(async () => {
-    if (finishedRef.current) return;
-    finishedRef.current = true;
-    clearSilenceTimer();
-    log("finishInterview: calling POST", API.interviewEnd);
-    transition("EVALUATING", "running existing evaluation pipeline");
-
-    try {
-      const res = await fetch(API.interviewEnd, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ interviewId: interviewIdRef.current }),
-      });
-      const json = await res.json();
-      log("finishInterview: response =", json);
-      if (!json.success) throw new Error(json.error || "Evaluation failed");
-      transition("REPORT_READY", "evaluation complete");
-    } catch (err) {
-      warn("finishInterview: error =", err);
-      failVoiceAgent(err instanceof Error ? err.message : "Evaluation failed");
-    } finally {
-      // Voice session is done regardless of evaluation outcome.
-      micRef.current?.stop();
-      playerRef.current?.clear();
-      if (keepAliveRef.current) {
-        clearInterval(keepAliveRef.current);
-        keepAliveRef.current = null;
-      }
-      // Issue #4: gracefully close the Deepgram socket now that the interview
-      // is complete. finishedRef is already true, so onClose stays silent.
-      connRef.current?.close();
-      connRef.current = null;
-    }
-  }, [clearSilenceTimer, failVoiceAgent, transition]);
-
   /**
    * Single funnel for answer-completion (function call OR silence fallback).
    * Guarded so the two triggers never double-advance.
    */
   const advanceTurn = useCallback(
     async (
-      trigger: "function_call" | "silence_fallback" | "no_response" | "skip",
+      trigger: "function_call" | "silence_fallback" | "no_response" | "skip" | "time_limit",
       transcriptOverride?: string
     ) => {
       log(
@@ -476,6 +457,8 @@ export function useVoiceAgent(): UseVoiceAgentReturn {
       }
       const sequence = currentSequenceRef.current;
       const transcript = answerBufferRef.current.trim();
+      const connection = connRef.current;
+      const hybridVoice = hybridVoiceRef.current;
       // Nothing to save yet (agent hasn't asked / candidate hasn't spoken).
       if (sequence <= 0) {
         log("advanceTurn: BLOCKED (sequence <= 0)");
@@ -483,6 +466,11 @@ export function useVoiceAgent(): UseVoiceAgentReturn {
       }
 
       advancingRef.current = true;
+      if (hybridVoice) {
+        currentAgentSpeechAllowedRef.current = false;
+        currentAgentSpeechKindRef.current = null;
+        playerRef.current?.clear();
+      }
       clearTurnTimers();
       store.getState().finalizeLiveUserTurn();
       logVoiceEvent("ANSWER_COMPLETE", "voice_agent", {
@@ -497,19 +485,20 @@ export function useVoiceAgent(): UseVoiceAgentReturn {
       // Ack the function call if this advance came from one.
       // The `content` feeds back into the LLM context â€” it MUST instruct the
       // agent to stop generating speech and wait for the next injected question.
-      if (pendingFnIdRef.current) {
-        log("advanceTurn: sending FunctionCallResponse for id =", pendingFnIdRef.current);
+      const functionCall = pendingFunctionRef.current;
+      if (functionCall) {
+        log("advanceTurn: sending FunctionCallResponse for id =", functionCall.id);
         connRef.current?.sendFunctionCallResponse({
           type: "FunctionCallResponse",
-          id: pendingFnIdRef.current,
-          name: COMPLETE_ANSWER_FUNCTION,
+          id: functionCall.id,
+          name: functionCall.name,
           content: JSON.stringify({
             status: "received",
             instruction:
-              "Answer saved. STOP TALKING NOW. Do not comment on the answer. Do not ask follow-up questions. Do not say anything at all. Wait in complete silence. The next interview question will be injected for you to speak shortly.",
+              "Stay silent and wait for an injected question. Do not speak or comment on the answer or proposal.",
           }),
         });
-        pendingFnIdRef.current = null;
+        pendingFunctionRef.current = null;
         // Wait a short beat so the LLM's "stay silent" instruction has time to
         // propagate before the InjectAgentMessage arrives. Without this gap the
         // LLM can fill the ~0ms window between ACK and inject with its own
@@ -519,10 +508,15 @@ export function useVoiceAgent(): UseVoiceAgentReturn {
       }
 
       try {
+        if (hybridVoice && clockRegistrationRef.current && !(await clockRegistrationRef.current)) {
+          throw new Error("Could not start the interview clock. Reconnect to continue.");
+        }
+        if (finishedRef.current || connRef.current !== connection) return;
         const durationSec = Math.max(
           0,
           Math.round((Date.now() - turnStartRef.current) / 1000)
         );
+        const answerStatus = trigger === "time_limit" ? "time_limit" : trigger === "skip" ? "skipped" : transcript ? "answered" : "no_response";
         const body = {
           interviewId: interviewIdRef.current,
           sequence,
@@ -534,16 +528,25 @@ export function useVoiceAgent(): UseVoiceAgentReturn {
               ? "(candidate skipped question)"
               : transcript || "(no answer provided)"),
           durationSec,
+          ...(hybridVoice && {
+            version: hybridVoice.version,
+            clientId: useInterviewStore.getState().clientId,
+            answerStatus,
+            transcript: answerStatus === "answered" ? transcript : "",
+            proposal: functionCall?.proposal,
+          }),
         };
-        log("advanceTurn: POST", API.interviewVoiceAnswer, body);
+        log("advanceTurn: POST", API.interviewVoiceAnswer, { sequence, trigger });
 
-        const res = await fetch(API.interviewVoiceAnswer, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(body),
-        });
+        const res = hybridVoice
+          ? await postVoiceMutation(API.interviewVoiceAnswer, body, { canRetry: () => !finishedRef.current && connRef.current === connection })
+          : await fetch(API.interviewVoiceAnswer, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+          });
         const json = await res.json();
-        log("advanceTurn: response =", json);
+        if (finishedRef.current || connRef.current !== connection) return;
 
         if (!json.success) throw new Error(json.error || "Failed to save answer");
         logVoiceEvent("TRANSCRIPT_SENT", "client", {
@@ -553,11 +556,13 @@ export function useVoiceAgent(): UseVoiceAgentReturn {
         });
         transition("TRANSCRIPT_SENT", `seq=${sequence}`);
 
-        const { done, nextQuestion, index, totalQuestions } = json.data as {
+        const { done, nextQuestion, index, totalQuestions, nextSlot, stage = "assessment" } = json.data as {
           done: boolean;
           index: number;
           totalQuestions: number;
           nextQuestion: VoiceQuestion | null;
+          nextSlot?: HybridSlotContext | null;
+          stage?: HybridVoiceStage;
         };
 
         log(
@@ -572,6 +577,9 @@ export function useVoiceAgent(): UseVoiceAgentReturn {
         );
 
         if (done || !nextQuestion) {
+          clearClockTicker();
+          currentSequenceRef.current = 0;
+          micRef.current?.stop();
           logVoiceEvent("INTERVIEW_FINISHED", "backend", {
             interviewId: interviewIdRef.current,
             sequence,
@@ -594,16 +602,21 @@ export function useVoiceAgent(): UseVoiceAgentReturn {
           });
           transition("WAIT_FOR_BACKEND", "evaluation continues outside voice agent");
           store.getState().setProgress(totalQuestions, totalQuestions);
-          // Give the closing line a moment to play, then evaluate.
-          setTimeout(() => void finishInterview(), 5000);
         } else {
+          if (hybridVoice) {
+            const slot = nextSlot ?? null;
+            hybridVoiceRef.current = { ...hybridVoice, nextSlot: slot, stage };
+            store.getState().setStage(stage);
+            questionsRef.current.push({ sequence: nextQuestion.sequence, prompt: nextQuestion.displayQuestion });
+            connection?.sendUpdatePrompt({ type: "UpdatePrompt", prompt: buildHybridVoicePrompt(slot) });
+          }
           logVoiceEvent("NEXT_QUESTION_RECEIVED", "backend", {
             interviewId: interviewIdRef.current,
             sequence: nextQuestion.sequence,
             isLastQuestion: index >= totalQuestions - 1,
           });
           log("advanceTurn: injecting next question seq =", nextQuestion.sequence);
-          store.getState().setProgress(index + 1, totalQuestions);
+          store.getState().setProgress(Math.min(index + 1, totalQuestions), totalQuestions);
           const isFinal = index >= totalQuestions - 1;
           transition("NEXT_QUESTION_RECEIVED", `seq=${nextQuestion.sequence}`, {
             source: "backend",
@@ -636,14 +649,34 @@ export function useVoiceAgent(): UseVoiceAgentReturn {
           injectQuestion(nextQuestion, leadIn);
         }
       } catch (err) {
+        if (finishedRef.current || connRef.current !== connection) return;
         warn("advanceTurn: ERROR =", err);
         failVoiceAgent(err instanceof Error ? err.message : "Failed to advance");
       } finally {
         advancingRef.current = false;
       }
     },
-    [clearTurnTimers, failVoiceAgent, finishInterview, injectQuestion, store, transition]
+    [clearClockTicker, clearTurnTimers, failVoiceAgent, injectQuestion, store, transition]
   );
+
+  const syncVoiceClock = useCallback((clock: VoiceSessionClock) => {
+    const remainingMs = voiceClockRemainingMs(clock);
+    const receivedAt = performance.now();
+    const tick = () => {
+      const timeLeft = remainingMs - (performance.now() - receivedAt);
+      const { state, setClockRemainingSeconds } = store.getState();
+      setClockRemainingSeconds(Math.max(0, Math.ceil(timeLeft / 1000)));
+      if (currentSequenceRef.current <= 0 || state === "ERROR" || finishedRef.current) return;
+      const answering = userHasSpokenRef.current || state === "USER_STARTED_SPEAKING" || state === "USER_ANSWERING";
+      if (timeLeft <= -HYBRID_ANSWER_GRACE_MS || (timeLeft <= HYBRID_CLOSING_MS && !answering)) {
+        void advanceTurn("time_limit");
+      }
+    };
+    clearClockTicker();
+    tick();
+    clockTickerRef.current = setInterval(tick, 1000);
+    return remainingMs;
+  }, [advanceTurn, clearClockTicker, store]);
 
   /** Whether it is safe to advance to the next question right now. */
   const canAdvanceNow = useCallback((): boolean => {
@@ -772,9 +805,16 @@ export function useVoiceAgent(): UseVoiceAgentReturn {
           const startIndex = useInterviewStore.getState().currentIndex || 0;
           const first = questionsRef.current[startIndex];
           if (first) {
+            const timeLeft = store.getState().clockRemainingSeconds;
+            if (hybridVoiceRef.current && timeLeft !== null && timeLeft * 1000 <= HYBRID_CLOSING_MS) {
+              currentSequenceRef.current = first.sequence;
+              void advanceTurn("time_limit");
+              break;
+            }
             log(`SettingsApplied: injecting question at index ${startIndex}, total = ${questionsRef.current.length}`);
-            store.getState().setProgress(startIndex + 1, questionsRef.current.length);
-            const isFinalQuestion = startIndex >= questionsRef.current.length - 1;
+            const total = hybridVoiceRef.current?.totalQuestions ?? questionsRef.current.length;
+            store.getState().setProgress(Math.min(startIndex + 1, total), total);
+            const isFinalQuestion = startIndex >= total - 1;
             transition(
               isFinalQuestion ? "FINAL_QUESTION" : "ASKING_QUESTION",
               `starting at seq=${first.sequence}`
@@ -805,7 +845,7 @@ export function useVoiceAgent(): UseVoiceAgentReturn {
               store.getState().finalizeLiveUserTurn();
               store.getState().appendTurn("user", content);
               clearTurnTimers();
-              pendingFnIdRef.current = null;
+              pendingFunctionRef.current = null;
               void advanceTurn("skip", "(candidate skipped question)");
               break;
             }
@@ -826,7 +866,7 @@ export function useVoiceAgent(): UseVoiceAgentReturn {
               // Cancel all pending timers and clear any pending function-call ack
               // so a queued complete_answer can never fire off this request.
               clearTurnTimers();
-              pendingFnIdRef.current = null;
+              pendingFunctionRef.current = null;
               logVoiceEvent(
                 explain ? "CLARIFICATION_REQUEST" : "REPEAT_REQUEST",
                 "candidate",
@@ -982,14 +1022,17 @@ export function useVoiceAgent(): UseVoiceAgentReturn {
           break;
 
         case "FunctionCallRequest": {
-          log("event: FunctionCallRequest", msg.functions);
           const functions = Array.isArray(msg.functions)
-            ? (msg.functions as { id: string; name: string }[])
+            ? (msg.functions as { id: string; name: string; arguments?: string }[])
             : [];
-          const call = functions.find(
-            (f) => f.name === COMPLETE_ANSWER_FUNCTION
-          );
+          const hybridVoice = hybridVoiceRef.current;
+          const functionName = hybridVoice ? HYBRID_ANSWER_FUNCTION : COMPLETE_ANSWER_FUNCTION;
+          const call = functions.find((f) => f.name === functionName);
           if (call) {
+            let proposal: unknown;
+            if (hybridVoice && typeof call.arguments === "string" && call.arguments.length <= 2048) {
+              try { proposal = JSON.parse(call.arguments); } catch { /* The server can select the backup. */ }
+            }
             // PRIMARY completion signal. The LLM has determined the candidate
             // finished their answer, so advance â€” but only if they actually
             // spoke AND have provided a substantive answer (MIN_ANSWER_CHARS)
@@ -1002,7 +1045,7 @@ export function useVoiceAgent(): UseVoiceAgentReturn {
               ? Date.now() - lastUserSpeechAtRef.current
               : 0;
             const hasSubstantiveAnswer =
-              bufferLen >= MIN_ANSWER_CHARS &&
+              (hybridVoice ? bufferLen > 0 : bufferLen >= MIN_ANSWER_CHARS) &&
               turnElapsedMs >= MIN_TURN_MS &&
               quietElapsedMs >= MIN_SILENCE_BEFORE_FUNCTION_MS;
 
@@ -1010,14 +1053,19 @@ export function useVoiceAgent(): UseVoiceAgentReturn {
               `FunctionCallRequest: complete_answer - bufferLen=${bufferLen} (min=${MIN_ANSWER_CHARS}), turnElapsed=${turnElapsedMs}ms (min=${MIN_TURN_MS}ms), quietElapsed=${quietElapsedMs}ms (min=${MIN_SILENCE_BEFORE_FUNCTION_MS}ms), userHasSpoken=${userHasSpokenRef.current}`
             );
 
-            if (userHasSpokenRef.current && hasSubstantiveAnswer) {
+            const staleProposal = typeof proposal === "object" && proposal !== null && "afterSequence" in proposal &&
+              Number.isInteger(proposal.afterSequence) && proposal.afterSequence !== currentSequenceRef.current;
+            const turnMovedOn = staleProposal || advancingRef.current || finishedRef.current;
+            if (userHasSpokenRef.current && hasSubstantiveAnswer && !turnMovedOn) {
               log("FunctionCallRequest: complete_answer â€” advancing (authoritative)");
-              pendingFnIdRef.current = call.id;
+              pendingFunctionRef.current = { id: call.id, name: call.name, proposal };
               void advanceTurn("function_call");
             } else {
               // Answer too short / turn too new â†’ this is not a real completion.
               // Ack to keep the agent silent and keep waiting; do NOT advance.
-              const reason = !userHasSpokenRef.current
+              const reason = turnMovedOn
+                ? "turn already moved on"
+                : !userHasSpokenRef.current
                 ? "candidate has not spoken yet"
                 : bufferLen < MIN_ANSWER_CHARS
                   ? `answer too short (${bufferLen} < ${MIN_ANSWER_CHARS} chars)`
@@ -1028,14 +1076,13 @@ export function useVoiceAgent(): UseVoiceAgentReturn {
               connRef.current?.sendFunctionCallResponse({
                 type: "FunctionCallResponse",
                 id: call.id,
-                name: COMPLETE_ANSWER_FUNCTION,
+                name: call.name,
                 content: JSON.stringify({
                   status: "ignored",
                   instruction:
                     "The candidate has not finished answering yet. STOP TALKING NOW. Do not say anything. Keep listening patiently until they are clearly done.",
                 }),
               });
-              pendingFnIdRef.current = null;
             }
           } else {
             warn("FunctionCallRequest: unknown function(s)", functions.map((f) => f.name));
@@ -1089,7 +1136,10 @@ export function useVoiceAgent(): UseVoiceAgentReturn {
       agentSpeakingRef.current = false;
       answerBufferRef.current = "";
       currentSequenceRef.current = 0;
-      pendingFnIdRef.current = null;
+      pendingFunctionRef.current = null;
+      hybridVoiceRef.current = interview.hybridVoice;
+      clockRegistrationRef.current = null;
+      store.getState().setStage(interview.hybridVoice?.stage ?? "assessment");
       userHasSpokenRef.current = false;
       expectedAgentSpeechRef.current = 0;
       currentAgentSpeechAllowedRef.current = false;
@@ -1114,9 +1164,20 @@ export function useVoiceAgent(): UseVoiceAgentReturn {
       }
 
       if (useInterviewStore.getState().currentIndex === questionsRef.current.length) {
-        store.getState().setProgress(questionsRef.current.length, questionsRef.current.length);
+        const total = interview.hybridVoice?.totalQuestions ?? questionsRef.current.length;
+        store.getState().setProgress(Math.min(questionsRef.current.length, total), total);
         transition("WAIT_FOR_BACKEND", "all answers were saved before reconnect");
         return { ok: true };
+      }
+
+      if (interview.hybridVoice && interview.voiceClock && syncVoiceClock(interview.voiceClock) <= HYBRID_CLOSING_MS) {
+        const pending = questionsRef.current[useInterviewStore.getState().currentIndex];
+        if (pending) {
+          currentSequenceRef.current = pending.sequence;
+          turnStartRef.current = Date.now();
+          void advanceTurn("time_limit");
+          return { ok: true };
+        }
       }
 
       transition("CONNECTING", "starting voice session");
@@ -1163,14 +1224,21 @@ export function useVoiceAgent(): UseVoiceAgentReturn {
         if (!settingsApplied || !microphoneStarted || player.suspended || micRef.current?.suspended) return;
 
         clockReported = true;
-        void fetch(API.interviewVoiceReady, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ interviewId: interview.id, clientId }),
+        clockRegistrationRef.current = postVoiceMutation(API.interviewVoiceReady, { interviewId: interview.id, clientId }, {
           keepalive: true,
-        }).then((response) => {
+          canRetry: () => !finishedRef.current && connRef.current === conn,
+        }).then(async (response) => {
           if (!response.ok) warn("Voice clock registration failed", response.status);
-        }).catch(() => warn("Voice clock registration failed"));
+          if (response.ok && interview.hybridVoice && !finishedRef.current && connRef.current === conn) {
+            const { data } = await response.json() as { data?: VoiceSessionClock };
+            if (!data || !Number.isFinite(voiceClockRemainingMs(data))) return false;
+            if (!finishedRef.current && connRef.current === conn && currentSequenceRef.current > 0) syncVoiceClock(data);
+          }
+          return response.ok;
+        }).catch(() => {
+          warn("Voice clock registration failed");
+          return false;
+        });
       }
 
       function handleAudioStateChange() {
@@ -1178,8 +1246,18 @@ export function useVoiceAgent(): UseVoiceAgentReturn {
         reportVoiceReady();
       }
 
+      function handleConnectionLoss() {
+        if (connRef.current !== conn || finishedRef.current) return;
+        const state = store.getState().state;
+        cleanup();
+        if (state !== "THANK_CANDIDATE" && state !== "WAIT_FOR_BACKEND" && state !== "EVALUATING" && state !== "REPORT_READY") {
+          failVoiceAgent(FRIENDLY.connectionLost);
+        }
+      }
+
       const conn = new AgentConnection({
         onMessage: (message) => {
+          if (connRef.current !== conn || finishedRef.current) return;
           if (message.type === "SettingsApplied") {
             settingsApplied = true;
             reportVoiceReady();
@@ -1187,24 +1265,12 @@ export function useVoiceAgent(): UseVoiceAgentReturn {
           handleMessage(message);
         },
         onAudio: (chunk) => {
-          if (currentAgentSpeechAllowedRef.current) {
+          if (connRef.current === conn && !finishedRef.current && currentAgentSpeechAllowedRef.current) {
             player.enqueue(chunk);
           }
         },
-        onClose: () => {
-          log("WebSocket: onClose, finished =", finishedRef.current);
-          // Issue #4: a close after finish/stop is expected and ignored. A close
-          // mid-interview surfaces a friendly, non-technical message.
-          if (!finishedRef.current && store.getState().state !== "REPORT_READY") {
-            failVoiceAgent(FRIENDLY.connectionLost);
-          }
-        },
-        onError: () => {
-          warn("WebSocket: onError");
-          if (!finishedRef.current) {
-            failVoiceAgent(FRIENDLY.connectionLost);
-          }
-        },
+        onClose: handleConnectionLoss,
+        onError: handleConnectionLoss,
       });
       connRef.current = conn;
       player.prepare(handleAudioStateChange);
@@ -1212,8 +1278,10 @@ export function useVoiceAgent(): UseVoiceAgentReturn {
       try {
         log("start: connecting WebSocket...");
         await conn.connect(token);
+        if (connRef.current !== conn || finishedRef.current) return { ok: false, error: "Aborted" };
         log("start: WebSocket connected");
       } catch (err) {
+        if (connRef.current !== conn || finishedRef.current) return { ok: false, error: "Aborted" };
         const message =
           err instanceof Error ? err.message : "Connection failed";
         warn("start: WebSocket error =", message);
@@ -1243,7 +1311,7 @@ export function useVoiceAgent(): UseVoiceAgentReturn {
       log("start: sending Settings");
       currentAgentSpeechAllowedRef.current = true;
       currentAgentSpeechKindRef.current = "other";
-      conn.sendSettings(buildInterviewAgentSettings());
+      conn.sendSettings(buildInterviewAgentSettings({ hybrid: interview.hybridVoice }));
 
       // 4. Keepalive to preserve the long session.
       keepAliveRef.current = setInterval(() => {
@@ -1260,10 +1328,15 @@ export function useVoiceAgent(): UseVoiceAgentReturn {
         });
         micRef.current = mic;
         await mic.start();
+        if (connRef.current !== conn || finishedRef.current) {
+          mic.stop();
+          return { ok: false, error: "Aborted" };
+        }
         microphoneStarted = true;
         handleAudioStateChange();
         log("start: microphone active", mic.suspended ? "(paused by the browser until the page is clicked)" : "");
       } catch (err) {
+        if (connRef.current !== conn || finishedRef.current) return { ok: false, error: "Aborted" };
         const name = err instanceof DOMException ? err.name : "";
         const message =
           name === "NotAllowedError" || name === "SecurityError"
@@ -1279,7 +1352,7 @@ export function useVoiceAgent(): UseVoiceAgentReturn {
 
       return { ok: true };
     },
-    [cleanup, failVoiceAgent, handleMessage, refreshAudioBlocked, resumeAudio, store, transition]
+    [advanceTurn, cleanup, failVoiceAgent, handleMessage, refreshAudioBlocked, resumeAudio, store, syncVoiceClock, transition]
   );
 
   return { start, stop, audioBlocked, resumeAudio };

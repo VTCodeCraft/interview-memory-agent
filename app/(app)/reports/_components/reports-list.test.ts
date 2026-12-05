@@ -69,6 +69,7 @@ const row = (key: string, date: string, score: number | null, extra: Partial<Rep
   status: score === null ? "processing" : "ready",
   date,
   score,
+  cohort: { key: "legacy:technical", label: "Technical", kind: "legacy", comparable: true },
   ...extra,
 });
 
@@ -84,6 +85,7 @@ describe("toRows", () => {
       status: "ready",
       date: "2026-10-01T11:00:00.000Z",
       score: 81.6,
+      cohort: { key: "legacy:technical", label: "Technical", kind: "legacy", comparable: true },
     });
   });
 
@@ -109,6 +111,13 @@ describe("toRows", () => {
 });
 
 describe("scores", () => {
+  it("withholds summaries that would compare hybrid and legacy scores", () => {
+    const date = "2026-10-01T12:00:00.000Z";
+    const legacy = [row("legacy-a", date, 60), row("legacy-b", date, 80)];
+    expect(summarize([...legacy, row("hybrid", date, 100, { assessmentVersion: 2, cohort: undefined })])).toBeNull();
+    expect(summarize(legacy)).toEqual({ count: 2, average: 70, highest: 80, cohortLabel: "Technical" });
+  });
+
   it("rounds for display and keeps the meter inside its track", () => {
     expect(displayScore(72.5)).toBe(73);
     expect(displayScore(64.2)).toBe(64);
@@ -124,12 +133,13 @@ describe("scores", () => {
       count: 2,
       average: 73,
       highest: 80,
+      cohortLabel: "Technical",
     });
   });
 
   it("counts every finished report, but averages only those with a score", () => {
     const unscored = row("c", "2026-10-04", null, { status: "ready" });
-    expect(summarize([row("a", "2026-10-01", 80), row("b", "2026-10-02", 60), unscored])).toEqual({ count: 3, average: 70, highest: 80 });
+    expect(summarize([row("a", "2026-10-01", 80), row("b", "2026-10-02", 60), unscored])).toEqual({ count: 3, average: 70, highest: 80, cohortLabel: "Technical" });
     expect(summarize([row("a", "2026-10-01", 80), unscored])).toBeNull();
   });
 });

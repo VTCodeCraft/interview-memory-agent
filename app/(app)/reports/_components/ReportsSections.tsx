@@ -12,6 +12,8 @@ import { LinkPending } from "@/components/ui/link-pending";
 import { ROUTES, routeTo } from "@/lib/utils/constants";
 import { ALL_INTERVIEW_TYPES, interviewTypeOptions } from "@/lib/utils/interview-type";
 import { cn } from "@/lib/utils";
+import { OrganizationFilter } from "@/components/interview/OrganizationFilter";
+import { ALL_ORGANIZATIONS, organizationLabel } from "@/lib/interview/results-cohort";
 import { Panel } from "@/app/(app)/interviews/_components/DashboardSections";
 import { dateParts } from "@/app/(app)/interviews/_components/dashboard-data";
 import {
@@ -70,7 +72,7 @@ export function ReportsHeader() {
       <p className="text-small font-medium text-fg-muted">Reports</p>
       <h1 className="ds-display mt-2 text-title text-balance text-fg">Interview reports</h1>
       <p className="mt-2 text-body text-fg-muted">
-        Each report scores a finished interview out of 100. Open one for its score breakdown, strengths and focus areas.
+        Open a finished interview for its assessment, strengths and focus areas.
       </p>
     </header>
   );
@@ -82,6 +84,7 @@ export function ReportsSummary({ summary }: { summary: ReportSummary }) {
   return (
     <Panel>
       <h2 className="sr-only">Summary</h2>
+      <p className="border-b border-line-subtle px-5 py-2 text-small text-fg-muted">Score group · {summary.cohortLabel}</p>
       <dl className="grid grid-cols-1 divide-y divide-line-subtle sm:grid-cols-3 sm:divide-x sm:divide-y-0">
         <Stat label="Reports">
           <span className="font-data text-metric-sm text-fg tabular-nums">{summary.count}</span>
@@ -135,6 +138,9 @@ export function ReportsList({
   const types = interviewTypeOptions(rows);
   const levels = levelCounts(rows);
   const remaining = matchCount - shown.length;
+  const organizations = rows.map((row) => row.organizationProfile);
+  const organization = view.organization ?? ALL_ORGANIZATIONS;
+  const cohort = rows.find((row) => row.interviewId === view.cohort)?.cohort;
 
   // The reset button and a link-selected type control may disappear on reset.
   const reset = () => {
@@ -181,7 +187,7 @@ export function ReportsList({
         </p>
       </div>
 
-      {controls.toolbar && (
+      {(controls.toolbar || organizations.some(Boolean) || organization !== ALL_ORGANIZATIONS || cohort) && (
         <div
           ref={toolbarRef}
           role="group"
@@ -189,6 +195,8 @@ export function ReportsList({
           className="flex flex-col gap-3 border-b border-line-subtle bg-canvas/60 px-5 py-3 sm:px-6 lg:flex-row lg:items-center"
         >
           <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:gap-3">
+            <OrganizationFilter organizations={organizations} value={organization} onChange={(value) => onViewChange({ organization: value, cohort: undefined })} />
+            {cohort && <Button variant="secondary" size="sm" onClick={() => onViewChange({ cohort: undefined })}>Clear score group</Button>}
             {controls.search && (
               <SearchField value={view.q} onChange={(q) => onViewChange({ q })} />
             )}
@@ -238,6 +246,8 @@ export function ReportsList({
         </div>
       )}
 
+      {cohort && <p className="border-b border-line-subtle px-5 py-2 text-small text-fg-muted">Score group · {cohort.label}{cohort.detail && ` · ${cohort.detail}`}</p>}
+
       {shown.length > 0 ? (
         <>
           <div
@@ -286,7 +296,7 @@ export function ReportsList({
 }
 
 function ReportRowLink({ row }: { row: ReportRow }) {
-  const meta = [row.type?.label, row.level].filter(Boolean).join(" · ");
+  const meta = [organizationLabel(row.organizationProfile), row.type?.label, row.level].filter(Boolean).join(" · ");
   const processing = row.status === "processing";
 
   // Below md: title and score share the first line and the details run the
@@ -301,7 +311,7 @@ function ReportRowLink({ row }: { row: ReportRow }) {
       </span>
 
       <span className="col-span-2 row-start-2 text-small text-fg-muted md:col-span-1">
-        {processing ? "Open to check its status" : meta}
+        {processing ? (meta || "Open to check its status") : meta}
         <span className="md:hidden">
           {(processing || meta) && " · "}
           <DateText iso={row.date} />
@@ -321,7 +331,7 @@ function ReportRowLink({ row }: { row: ReportRow }) {
             Processing
           </Badge>
         ) : row.score === null ? (
-          <span className="text-small text-fg-subtle">No score</span>
+          <span className="text-small text-fg-subtle">{row.assessmentVersion === 2 ? "Insufficient evidence" : "No score"}</span>
         ) : (
           <>
             <span aria-hidden className="hidden w-16 lg:block">

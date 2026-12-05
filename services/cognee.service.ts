@@ -21,7 +21,6 @@ import {
   logRecallFailed,
   logForgetStart,
   logForgetComplete,
-  logForgetFailed,
 } from "@/lib/cognee/logger";
 import {
   markCogneeSaveStart,
@@ -35,6 +34,10 @@ import {
   hasCogneeMemory,
 } from "@/services/pipelineUsage.service";
 import { sanitizeError } from "@/lib/ai/pricing";
+import { Prisma } from "@prisma/client";
+import { prisma } from "@/lib/db/prisma";
+import { assessedMemoryFindings, type AssessedMemoryFinding } from "./memory-builder.service";
+import { interviewsAfterMemoryReset } from "../lib/cognee/memory-window";
 
 
 // ── Public types ──────────────────────────────────────────────────────────
@@ -60,7 +63,10 @@ export type CandidateMemoryContext = {
   formatted: string | null;
   count: number;
   focus: CandidateMemoryFocus;
+  assessedFindings: CandidateAssessedFinding[];
 };
+
+export type CandidateAssessedFinding = AssessedMemoryFinding & { interviewId: string; role: string };
 
 /** Params for historical evaluation recall (Phase 6). */
 export type HistoricalEvaluationRecallParams = {
@@ -158,6 +164,7 @@ export async function remember(
     const result = await client.request("/api/v1/remember", {
       method: "POST",
       formData,
+      signal: AbortSignal.timeout(20_000),
     });
 
     if (interviewId) {
@@ -192,6 +199,7 @@ export async function recall(
 
   return client.request<CogneeRecallResult>("/api/v1/recall", {
     method: "POST",
+    signal: AbortSignal.timeout(15_000),
     body: {
       query,
       datasets: [datasetName],
@@ -223,6 +231,7 @@ export async function improve(
 
   return client.request("/api/v1/improve", {
     method: "POST",
+    signal: AbortSignal.timeout(20_000),
     body: {
       datasetName,
       runInBackground: false,
@@ -252,6 +261,7 @@ export async function forget(userId: string): Promise<ForgetResult> {
 
   await client.request("/api/v1/forget", {
     method: "POST",
+    signal: AbortSignal.timeout(20_000),
     body: { dataset, everything: false },
   });
 
@@ -369,7 +379,7 @@ Return concise structured context using these exact headings when evidence exist
 - Improvement Since Last Interview
 - Areas Still Needing Practice
 - Recent Recommendations
-Prioritize repeated patterns over one-off observations. Do not include raw transcripts, resume text, job descriptions, audio, or interview questions.`;
+Prioritize repeated patterns over one-off observations. Hybrid assessment version 2 records contain assessed findings only. A finding with kind practice is a supported focus area. Never turn an unasked or unassessed topic into a weakness. Do not include raw transcripts, resume text, job descriptions, audio, or interview questions.`;
 }
 
 function buildCandidateMemoryFocus(memories: string[]): CandidateMemoryFocus {
@@ -389,12 +399,14 @@ function buildCandidateMemoryFocus(memories: string[]): CandidateMemoryFocus {
   };
 }
 
-function formatCandidateMemory(memories: string[]): string | null {
-  if (memories.length === 0) return null;
-  return memories
+function formatCandidateMemory(memories: string[], findings: CandidateAssessedFinding[]): string | null {
+  const assessed = findings.length ? `Assessed hybrid findings:\n${findings.map((finding) =>
+    `- ${finding.kind} for ${finding.role}, ${finding.skill}: ${finding.feedback}`,
+  ).join("\n").slice(0, 1750)}` : "";
+  const recalled = memories
     .map((m, i) => `Memory ${i + 1}:\n${m}`)
-    .join("\n\n")
-    .slice(0, 3500);
+    .join("\n\n");
+  return [assessed, recalled].filter(Boolean).join("\n\n").slice(0, 3500) || null;
 }
 
 /** Baseline candidate context: first interview / Cognee not consulted. */
@@ -402,6 +414,7 @@ export const EMPTY_CANDIDATE_CONTEXT: CandidateMemoryContext = {
   memories: [],
   formatted: null,
   count: 0,
+  assessedFindings: [],
   focus: {
     recurringStrengths: [],
     recurringWeaknesses: [],
@@ -410,20 +423,45 @@ export const EMPTY_CANDIDATE_CONTEXT: CandidateMemoryContext = {
   },
 };
 
+async function getMemoryScope(userId: string) {
+  return prisma.user.findUnique({ where: { id: userId }, select: { cogneeMemoryResetAt: true } });
+}
+
+async function listPublishedAssessments(userId: string, resetAt: Date | null): Promise<CandidateAssessedFinding[]> {
+  const reports = await prisma.report.findMany({
+    where: {
+      assessment: { not: Prisma.DbNull },
+      interview: {
+        userId,
+        ...interviewsAfterMemoryReset(resetAt),
+        pipelineUsage: { is: { cogneeSaveStatus: "SUCCESS", ...(resetAt && { cogneeSaveCompletedAt: { gt: resetAt } }) } },
+      },
+    },
+    orderBy: { createdAt: "desc" }, take: 5,
+    select: { interviewId: true, assessment: true, interview: { select: { role: true } } },
+  });
+  return reports.flatMap((report) => assessedMemoryFindings(report.assessment).map((finding) => ({
+    ...finding, interviewId: report.interviewId, role: report.interview.role,
+  }))).slice(0, 12);
+}
+
 export async function recallCandidateMemory(
   params: CandidateMemoryRecallParams,
   /** Optional: pass interviewId to record retrieval metrics in pipeline usage. */
   interviewId?: string | null,
 ): Promise<CandidateMemoryContext> {
   const empty = EMPTY_CANDIDATE_CONTEXT;
+  const scope = await getMemoryScope(params.userId).catch(() => null);
+  if (!scope) return empty;
+  const resetAt = scope.cogneeMemoryResetAt;
 
   // ── First-interview optimization ──────────────────────────────────────────
   // If there is no Cognee memory for this user, skip retrieval entirely.
   // A failed prior save means nothing to retrieve — SKIPPED is the correct status.
-  if (interviewId) {
+  if (interviewId || resetAt) {
     const hasMemory = await hasCogneeMemory(params.userId);
     if (!hasMemory) {
-      await markCogneeRetrievalSkipped(interviewId);
+      if (interviewId) await markCogneeRetrievalSkipped(interviewId);
       log("No Cognee memory found — skipping retrieval for first interview");
       return empty;
     }
@@ -443,6 +481,8 @@ export async function recallCandidateMemory(
     company: params.company,
     interviewType: params.interviewType,
   });
+
+  const findings = listPublishedAssessments(params.userId, resetAt).catch(() => []);
 
   try {
     const result = await recall(buildCandidateMemoryQuery(params), params.userId);
@@ -466,7 +506,9 @@ export async function recallCandidateMemory(
       );
     }
 
-    if (memories.length === 0) return empty;
+    const assessedFindings = await findings;
+    const currentScope = await getMemoryScope(params.userId);
+    if (!currentScope || currentScope.cogneeMemoryResetAt?.getTime() !== resetAt?.getTime()) return empty;
 
     const focus = buildCandidateMemoryFocus(memories);
 
@@ -478,9 +520,10 @@ export async function recallCandidateMemory(
 
     return {
       memories,
-      formatted: formatCandidateMemory(memories),
-      count: memories.length,
+      formatted: formatCandidateMemory(memories, assessedFindings),
+      count: memories.length || assessedFindings.length,
       focus,
+      assessedFindings,
     };
   } catch (reason) {
     logRecallFailed({
@@ -496,7 +539,15 @@ export async function recallCandidateMemory(
         sanitizeError(reason),
       );
     }
-    return empty;
+    const assessedFindings = await findings;
+    const currentScope = await getMemoryScope(params.userId).catch(() => null);
+    if (!currentScope || currentScope.cogneeMemoryResetAt?.getTime() !== resetAt?.getTime()) return empty;
+    return assessedFindings.length ? {
+      ...empty,
+      assessedFindings,
+      formatted: formatCandidateMemory([], assessedFindings),
+      count: assessedFindings.length,
+    } : empty;
   }
 }
 
@@ -520,7 +571,7 @@ Include all available information about:
 - Topics that have been recommended repeatedly but remain unresolved
 - Topics the candidate has mastered and need not be re-tested
 - Improvement summary since last interview
-Return this as structured evaluation context for Gemini to use when comparing the current interview against the candidate's progress history. Do not include raw transcripts, resume text, or interview questions.`;
+Return this as structured evaluation context for Gemini to use when comparing the current interview against the candidate's progress history. Only use scores explicitly present in legacy score records. Hybrid assessment version 2 findings do not contain comparable scores. Do not include raw transcripts, resume text, or interview questions.`;
 }
 
 function parseScoreFromMemory(memories: string[], labels: string[]): number | null {
@@ -618,6 +669,8 @@ export async function recallHistoricalMemory(
   params: HistoricalEvaluationRecallParams,
 ): Promise<HistoricalEvaluationContext> {
   const empty = EMPTY_HISTORICAL_CONTEXT;
+  const scope = await getMemoryScope(params.userId).catch(() => null);
+  if (!scope || (scope.cogneeMemoryResetAt && !await hasCogneeMemory(params.userId))) return empty;
 
   const t = startTimer();
 
@@ -630,6 +683,8 @@ export async function recallHistoricalMemory(
 
   try {
     const result = await recall(buildHistoricalEvaluationQuery(params), params.userId);
+    const currentScope = await getMemoryScope(params.userId);
+    if (!currentScope || currentScope.cogneeMemoryResetAt?.getTime() !== scope.cogneeMemoryResetAt?.getTime()) return empty;
     const memories = result
       .map(getRecallText)
       .filter((m): m is string => Boolean(m))

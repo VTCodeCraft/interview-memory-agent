@@ -1,6 +1,8 @@
 import type { Report } from "@/types";
 import type { RowLabels } from "@/app/(app)/reports/_components/reports-list";
 import { interviewTypeRank, normalizeInterviewType, UNRECORDED_INTERVIEW_TYPE, type InterviewType } from "../../../../lib/utils/interview-type";
+import { reportCohort, type OrganizationFilterValue, type OrganizationProfile, type ResultCohort } from "../../../../lib/interview/results-cohort";
+import { DEFAULT_VIEW, viewQuery } from "../../reports/_components/reports-list";
 
 /**
  * View logic for /analytics. Everything comes from finished reports
@@ -31,6 +33,9 @@ export interface AnalyticsRow {
   title: string;
   overall: number | null;
   categories: Record<CategoryKey, number | null>;
+  assessmentVersion?: number;
+  organizationProfile?: OrganizationProfile;
+  cohort?: ResultCohort;
 }
 
 const finite = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
@@ -55,6 +60,9 @@ export function toAnalyticsRows(reports: Report[], labels: RowLabels): Analytics
       title: [context?.role || "Interview", labels.company(context?.company, context?.customCompanyName)].filter(Boolean).join(" · "),
       overall: finite(evaluation?.overallScore) ? evaluation.overallScore : null,
       categories,
+      assessmentVersion: evaluation?.assessment?.version ?? evaluation?.assessmentVersion,
+      ...(context?.organizationProfile && { organizationProfile: context.organizationProfile }),
+      cohort: reportCohort(report),
     };
   });
 }
@@ -69,33 +77,58 @@ export interface TypeGroup {
   levels: string[];
   first: string;
   last: string;
+  cohort?: ResultCohort;
+}
+
+function makeGroup(type: InterviewType, rows: AnalyticsRow[], cohort?: ResultCohort): TypeGroup {
+  const sorted = [...rows].sort((a, b) => time(a.date) - time(b.date));
+  return {
+    type, rows: sorted,
+    levels: [...new Set(sorted.map((row) => row.level).filter((level): level is string => Boolean(level)))],
+    first: sorted[0].date,
+    last: sorted[sorted.length - 1].date,
+    ...(cohort && { cohort }),
+  };
 }
 
 /** One group per interview type; scores are never mixed across types. */
 export function groupByType(rows: AnalyticsRow[]): TypeGroup[] {
   const groups = new Map<string, AnalyticsRow[]>();
   for (const row of rows) {
+    if (row.assessmentVersion !== undefined) continue;
     const group = groups.get(row.type.key) ?? [];
     group.push(row);
     groups.set(row.type.key, group);
   }
 
   return [...groups.values()]
-    .map((list) => {
-      const sorted = [...list].sort((a, b) => time(a.date) - time(b.date));
-      return {
-        type: list[0].type,
-        rows: sorted,
-        levels: [...new Set(sorted.map((row) => row.level).filter((level): level is string => Boolean(level)))],
-        first: sorted[0].date,
-        last: sorted[sorted.length - 1].date,
-      };
-    })
+    .map((list) => makeGroup(list[0].type, list, list[0].cohort))
     // Recorded types first (most interviews first); "Type not recorded" always last.
     .sort((a, b) =>
       Number(a.type.key === UNRECORDED_INTERVIEW_TYPE.key) - Number(b.type.key === UNRECORDED_INTERVIEW_TYPE.key) ||
       b.rows.length - a.rows.length || interviewTypeRank(a.type.key) - interviewTypeRank(b.type.key),
     );
+}
+
+export function groupHybridCohorts(rows: AnalyticsRow[]): TypeGroup[] {
+  const groups = new Map<string, { cohort: ResultCohort; rows: AnalyticsRow[] }>();
+  for (const row of rows) {
+    if (row.cohort?.kind !== "hybrid") continue;
+    const group = groups.get(row.cohort.key) ?? { cohort: row.cohort, rows: [] };
+    group.rows.push(row);
+    groups.set(row.cohort.key, group);
+  }
+  return [...groups.values()].map(({ cohort, rows }) => makeGroup({ key: cohort.key, label: cohort.label }, rows, cohort))
+    .sort((a, b) => b.rows.length - a.rows.length || a.type.label.localeCompare(b.type.label));
+}
+
+export function groupReportsQuery(group: TypeGroup, organization: OrganizationFilterValue) {
+  const anchor = group.rows[0];
+  return viewQuery({
+    ...DEFAULT_VIEW,
+    ...(group.cohort?.kind === "hybrid" ? { organization: anchor.organizationProfile } : { type: group.type.key, organization }),
+    cohort: group.cohort ? anchor.interviewId : undefined,
+  });
 }
 
 /* ── Statistics within one type ─────────────────────────────────────────── */

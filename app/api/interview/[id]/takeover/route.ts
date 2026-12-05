@@ -1,14 +1,6 @@
 import { NextResponse } from "next/server";
 import { auth } from "@clerk/nextjs/server";
 import { prisma } from "@/lib/db/prisma";
-import { InterviewStatus } from "@prisma/client";
-
-const ACTIVE_STATUSES = [
-  InterviewStatus.PENDING,
-  InterviewStatus.GENERATING,
-  InterviewStatus.READY,
-  InterviewStatus.ONGOING,
-];
 
 export async function POST(
   request: Request,
@@ -22,7 +14,7 @@ export async function POST(
     }
 
     const { clientId } = await request.json();
-    if (!clientId) {
+    if (typeof clientId !== "string" || !clientId.trim() || clientId.length > 128) {
       return NextResponse.json({ success: false, error: "clientId is required" }, { status: 400 });
     }
 
@@ -34,42 +26,29 @@ export async function POST(
       return NextResponse.json({ success: false, error: "User not found" }, { status: 404 });
     }
 
-    const interview = await prisma.interview.findFirst({
-      where: {
-        id: params.id,
-        userId: user.id,
-        status: { in: ACTIVE_STATUSES },
-      },
-      select: { id: true, questions: true },
-    });
+    // Update the claim on the latest row so a concurrent answer cannot lose its committed question.
+    const updated = await prisma.$executeRaw`
+      UPDATE "Interview"
+      SET "questions" = jsonb_set(
+        CASE jsonb_typeof("questions")
+          WHEN 'object' THEN "questions"
+          WHEN 'array' THEN jsonb_build_object('questions', "questions")
+          ELSE '{}'::jsonb
+        END,
+        '{activeClientId}', to_jsonb(${clientId}::text)
+      ), "updatedAt" = ${new Date()}
+      WHERE "id" = ${params.id} AND "userId" = ${user.id}
+        AND "status" IN ('PENDING', 'GENERATING', 'READY', 'ONGOING')
+    `;
 
-    if (!interview) {
+    if (!updated) {
       return NextResponse.json(
         { success: false, error: "Interview not found or not active" },
         { status: 404 }
       );
     }
 
-    // Embed the activeClientId into the questions JSON blob
-    // This allows the backend to know which device owns the active session.
-    let parsedQuestions = interview.questions as any;
-    if (!parsedQuestions) {
-       parsedQuestions = {};
-    }
-    
-    // Support both `{ questions: [...] }` and `[...]` shapes just in case
-    if (Array.isArray(parsedQuestions)) {
-      parsedQuestions = { questions: parsedQuestions, activeClientId: clientId };
-    } else {
-      parsedQuestions = { ...parsedQuestions, activeClientId: clientId };
-    }
-
-    await prisma.interview.update({
-      where: { id: interview.id },
-      data: { questions: parsedQuestions },
-    });
-
-    return NextResponse.json({ success: true, data: { interviewId: interview.id } });
+    return NextResponse.json({ success: true, data: { interviewId: params.id } });
   } catch (error) {
     console.error("[INTERVIEW_TAKEOVER_ERROR]", error);
     return NextResponse.json(

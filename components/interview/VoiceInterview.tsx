@@ -12,6 +12,8 @@ import { useInterviewStore } from "@/store/useInterviewStore";
 import type { Interview } from "@/types";
 import { API, ROUTES, routeTo } from "@/lib/utils/constants";
 import { cn } from "@/lib/utils";
+import { HYBRID_CLOSING_MS } from "@/lib/interview/voice-clock";
+import { postVoiceMutation } from "@/lib/interview/voice-request";
 import { EndInterviewDialog, StatusOrb, Transcript } from "./live-room/RoomParts";
 import { FINISHING_STATES, currentQuestionText, errorGuidance, progressLabel, roomStatus } from "./live-room/room-state";
 
@@ -39,10 +41,12 @@ const VOICE_TIPS = [
 export default function VoiceInterview({ interview, onExit }: VoiceInterviewProps) {
   const router = useRouter();
   const { start, stop, audioBlocked, resumeAudio } = useVoiceAgent();
-  const { state, turns, error, currentQuestion, totalQuestions } = useVoiceAgentStore();
+  const { state, turns, error, currentQuestion, totalQuestions, activeQuestionText, stage, clockRemainingSeconds } = useVoiceAgentStore();
   const clientId = useInterviewStore((s) => s.clientId);
 
   const startedRef = useRef(false);
+  const reportRequestRef = useRef<Promise<void> | null>(null);
+  const hybrid = Boolean(interview.hybridVoice);
   // End flow: null -> hidden, "confirm" -> "End interview?", "report" -> "Get a report?"
   const [endStep, setEndStep] = useState<null | "confirm" | "report">(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -72,6 +76,8 @@ export default function VoiceInterview({ interview, onExit }: VoiceInterviewProp
       void start({
         id: interview.id,
         clockEnabled: interview.voiceClock !== undefined,
+        voiceClock: interview.voiceClock,
+        hybridVoice: interview.hybridVoice,
         questions: (interview.questions ?? []).map((q) => ({
           sequence: q.sequence,
           ttsTranscript: q.ttsTranscript,
@@ -131,6 +137,21 @@ export default function VoiceInterview({ interview, onExit }: VoiceInterviewProp
     return () => channel.close();
   }, [interview.id, clientId, stop, router]);
 
+  const requestReport = useCallback(() => {
+    if (reportRequestRef.current) return reportRequestRef.current;
+    const request = postVoiceMutation(API.interviewEnd, { interviewId: interview.id, ...(hybrid && { clientId }) }).then(async (response) => {
+      if (!response.ok) {
+        const data = await response.json().catch(() => null);
+        throw new Error(data?.code === "VOICE_CLIENT_MISMATCH" ? "Session taken over by another tab." : "Could not finish this interview. Reconnect to try again.");
+      }
+    }).catch((error: unknown) => {
+      reportRequestRef.current = null;
+      throw error;
+    });
+    reportRequestRef.current = request;
+    return request;
+  }, [clientId, hybrid, interview.id]);
+
   // Natural completion: once the candidate answers the last question the agent
   // moves to THANK_CANDIDATE. Don't make the user wait on the voice screen for
   // evaluation: play the short closing line, then redirect to the report page,
@@ -143,19 +164,17 @@ export default function VoiceInterview({ interview, onExit }: VoiceInterviewProp
       const t = setTimeout(async () => {
         try {
           // Trigger the end endpoint to queue the report generation before navigating
-          await fetch(API.interviewEnd, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ interviewId: interview.id }),
-          });
+          await requestReport();
         } catch (e) {
           console.error("Failed to trigger natural report generation", e);
+          useVoiceAgentStore.getState().setError(e instanceof Error ? e.message : "Could not finish this interview.");
+          return;
         }
         goToReport();
       }, 2500);
       return () => clearTimeout(t);
     }
-  }, [state, goToReport, interview.id]);
+  }, [state, goToReport, requestReport]);
 
   const isEvicted = error?.includes("taken over");
 
@@ -176,13 +195,13 @@ export default function VoiceInterview({ interview, onExit }: VoiceInterviewProp
     setIsSubmitting(true);
     try {
       // Manually trigger the end endpoint to queue the report generation
-      await fetch(API.interviewEnd, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ interviewId: interview.id }),
-      });
+      await requestReport();
     } catch (e) {
       console.error("Failed to trigger early report generation", e);
+      setIsSubmitting(false);
+      setEndStep(null);
+      useVoiceAgentStore.getState().setError(e instanceof Error ? e.message : "Could not finish this interview.");
+      return;
     }
     goToReport();
   };
@@ -196,9 +215,13 @@ export default function VoiceInterview({ interview, onExit }: VoiceInterviewProp
 
   const status = roomStatus(state);
   const progress = progressLabel(currentQuestion, totalQuestions);
-  const question = currentQuestionText(interview.questions ?? [], currentQuestion);
+  const question = activeQuestionText ?? currentQuestionText(interview.questions ?? [], currentQuestion);
   const problem = state === "ERROR" ? errorGuidance(error) : null;
   const finishing = status.mode === "finishing" || status.mode === "complete";
+  const isOpenConversation = stage === "conversation";
+  const countdown = clockRemainingSeconds === null ? null :
+    `${Math.floor(clockRemainingSeconds / 60)}:${String(clockRemainingSeconds % 60).padStart(2, "0")}`;
+  const clockClosing = clockRemainingSeconds !== null && clockRemainingSeconds * 1000 <= HYBRID_CLOSING_MS;
 
   return (
     <div className="ds-page flex h-dvh flex-col overflow-hidden">
@@ -221,11 +244,17 @@ export default function VoiceInterview({ interview, onExit }: VoiceInterviewProp
             </span>
           </div>
           <div className="flex shrink-0 items-center gap-2 sm:gap-3">
-            {progress && (
+            {progress && !isOpenConversation && (
               <span className="hidden text-small text-fg-muted md:inline">
                 Question <span className="font-data tabular-nums text-fg">{Math.min(Math.max(currentQuestion, 1), totalQuestions)}</span> of{" "}
                 <span className="font-data tabular-nums">{totalQuestions}</span>
               </span>
+            )}
+            {countdown && !finishing && (
+              <span role="timer" aria-label="Interview time remaining" className={cn(
+                "rounded-control border border-line bg-panel px-2 py-1 font-data text-small tabular-nums",
+                clockClosing ? "text-danger" : "text-fg-muted",
+              )}>{countdown}</span>
             )}
             <span className="inline-flex h-8 items-center gap-2 rounded-control border border-line bg-panel px-2.5 text-small font-medium text-fg">
               <span
@@ -319,7 +348,7 @@ export default function VoiceInterview({ interview, onExit }: VoiceInterviewProp
             {!problem && question && !finishing && (
               <section aria-labelledby="question-title" className="ds-surface rounded-card p-4 sm:p-5 lg:p-6">
                 <h2 id="question-title" className="text-small font-medium text-fg-muted">
-                  {progress ? (
+                  {isOpenConversation ? "Open conversation" : progress ? (
                     <>
                       Question <span className="font-data tabular-nums text-fg">{Math.min(Math.max(currentQuestion, 1), totalQuestions)}</span> of{" "}
                       <span className="font-data tabular-nums">{totalQuestions}</span>
@@ -329,6 +358,7 @@ export default function VoiceInterview({ interview, onExit }: VoiceInterviewProp
                   )}
                 </h2>
                 <p className="mt-2 max-h-28 overflow-y-auto text-body text-fg sm:max-h-36 lg:max-h-none lg:text-lead">{question}</p>
+                {clockClosing && <p role="status" className="mt-2 text-small text-fg-muted">Time is nearly up. Finish your current answer.</p>}
               </section>
             )}
 

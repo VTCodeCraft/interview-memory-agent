@@ -12,6 +12,7 @@
 import {
   improve as improveInCognee,
   remember as rememberInCognee,
+  forget as forgetInCognee,
 } from "@/services/cognee.service";
 import {
   buildMemory,
@@ -30,6 +31,7 @@ import {
   logValidationFailed,
 } from "@/lib/cognee/logger";
 import { validateMemory } from "@/lib/cognee/validator";
+import { withUserMemoryLock } from "../lib/cognee/memory-lock";
 
 // ── Helpers ───────────────────────────────────────────────────────────────
 
@@ -77,6 +79,26 @@ export async function persistInterviewMemory(
     return;
   }
 
+  const { userId, interviewId } = memory;
+  if (!userId || !interviewId) return;
+  try {
+    await withUserMemoryLock(userId, async (tx) => {
+      const interview = await tx.interview.findFirst({
+        where: { id: interviewId, userId, status: "COMPLETED" },
+        select: { endedAt: true, createdAt: true, user: { select: { cogneeMemoryResetAt: true } } },
+      });
+      if (!interview) return;
+      const cutoff = interview.user.cogneeMemoryResetAt;
+      if (cutoff && (interview.endedAt ?? interview.createdAt) <= cutoff) return;
+      await writeInterviewMemory(memory, userId, interviewId);
+    });
+  } catch (reason) {
+    logRememberFailed({ interviewId, reason: getErrorMessage(reason), durationMs: 0 });
+  }
+}
+
+async function writeInterviewMemory(memory: ReturnType<typeof buildMemory>, userId: string, interviewId: string) {
+
   // 3. remember()
   const rememberTimer = startTimer();
   logRememberStart({ interviewId: memory.interviewId, userId: memory.userId });
@@ -84,7 +106,7 @@ export async function persistInterviewMemory(
   try {
     // Pass memory.userId so memories go into the user's own Cognee dataset.
     // Without this, all users share one dataset and concurrent writes cause 409 conflicts.
-    const result = await rememberInCognee(memory, memory.userId, memory.interviewId);
+    const result = await rememberInCognee(memory, userId, interviewId);
     const memoryId = getRememberResultId(result);
     logRememberComplete({
       interviewId: memory.interviewId,
@@ -107,9 +129,18 @@ export async function persistInterviewMemory(
 
   try {
     // Pass memory.userId so improve() enriches the same dataset that remember() wrote to.
-    await improveInCognee(memory.userId);
+    await improveInCognee(userId);
     logImproveComplete(elapsed(improveTimer));
   } catch (reason) {
     logImproveFailed(getErrorMessage(reason), elapsed(improveTimer));
   }
+}
+
+/** Keep earlier reports available while excluding their findings from future personalization. */
+export function resetInterviewMemory(userId: string) {
+  return withUserMemoryLock(userId, async (tx) => {
+    const result = await forgetInCognee(userId);
+    await tx.user.update({ where: { id: userId }, data: { cogneeMemoryResetAt: new Date() } });
+    return result;
+  });
 }

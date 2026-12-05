@@ -39,6 +39,7 @@ model User {
   interviews      Interview[]
   answers         Answer[]
   analytics       InterviewAnalytics?
+  cogneeMemoryResetAt DateTime?
   createdAt       DateTime            @default(now())
   updatedAt       DateTime            @updatedAt
 
@@ -154,12 +155,13 @@ model Report {
   id                  String    @id @default(cuid())
   interviewId         String    @unique
   interview           Interview @relation(fields: [interviewId], references: [id], onDelete: Cascade)
-  overallScore        Float
-  technicalScore      Float
-  communicationScore  Float
-  confidenceScore     Float
-  behavioralScore     Float
-  problemSolvingScore Float
+  overallScore        Float?
+  technicalScore      Float?
+  communicationScore  Float?
+  confidenceScore     Float?
+  behavioralScore     Float?
+  problemSolvingScore Float?
+  assessment          Json?
   strengths           String[]
   weaknesses          String[]
   missingTopics       String[]

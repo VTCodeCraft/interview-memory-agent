@@ -1,9 +1,17 @@
 export const VOICE_SESSION_DURATION_MS = 15 * 60 * 1000;
+export const HYBRID_ASSESSED_MIN_MS = 60_000;
+export const HYBRID_CONVERSATION_MIN_MS = 90_000;
+export const HYBRID_CLOSING_MS = 10_000;
+export const HYBRID_ANSWER_GRACE_MS = 15_000;
 
 export interface VoiceSessionClock {
   startedAt: string;
   deadlineAt: string;
   serverNow: string;
+}
+
+export function voiceClockRemainingMs(clock: VoiceSessionClock): number {
+  return Date.parse(clock.deadlineAt) - Date.parse(clock.serverNow);
 }
 
 export function isVoiceSessionClockEnabled() {

@@ -3,6 +3,7 @@ import { auth } from "@clerk/nextjs/server";
 import { prisma } from "@/lib/db/prisma";
 import { InterviewStatus } from "@prisma/client";
 import { isVoiceSessionClockEnabled, voiceClockSnapshot } from "../../../../lib/interview/voice-clock";
+import { getHybridVoiceSnapshot, hasHybridVoicePlan, isHybridVoiceEnabled, readHybridVoicePlan } from "../../../../lib/interview/hybrid-voice";
 import {
   pendingVoiceQuestionIndex,
   readStoredAnswerSequences,
@@ -17,14 +18,14 @@ const NON_RESUMABLE: InterviewStatus[] = [
   InterviewStatus.CANCELLED,
 ];
 
-function toUiQuestion(interviewId: string, q: StoredVoiceQuestion) {
+function toUiQuestion(interviewId: string, q: StoredVoiceQuestion, hybrid: boolean) {
   return {
     id: `${interviewId}-${q.sequence}`,
     sequence: q.sequence,
     type: q.category.toLowerCase(),
     prompt: q.displayQuestion,
-    ttsTranscript: q.ttsTranscript || q.displayQuestion,
-    expectedPoints: q.expectedDiscussion ? [q.expectedDiscussion] : [],
+    ttsTranscript: hybrid ? q.displayQuestion : q.ttsTranscript || q.displayQuestion,
+    expectedPoints: !hybrid && q.expectedDiscussion ? [q.expectedDiscussion] : [],
     difficulty: q.difficulty.toLowerCase() || "medium",
   };
 }
@@ -97,15 +98,25 @@ export async function GET(
     }
 
     // ── Build UI-ready question list ──────────────────────────────────────
+    const hybrid = hasHybridVoicePlan(interview.questions);
     const storedQuestions = readStoredVoiceQuestions(interview.questions);
     const uiQuestions = storedQuestions.map((q) =>
-      toUiQuestion(interview.id, q),
+      toUiQuestion(interview.id, q, hybrid),
     );
 
     const currentQuestionIndex = pendingVoiceQuestionIndex(
       storedQuestions,
       readStoredAnswerSequences(interview.answer?.answers),
     );
+
+    let hybridVoice;
+    if (hybrid) {
+      const plan = isHybridVoiceEnabled() ? readHybridVoicePlan(interview.questions) : null;
+      if (!plan) {
+        return NextResponse.json({ success: false, error: "Hybrid voice is unavailable" }, { status: 409 });
+      }
+      hybridVoice = getHybridVoiceSnapshot(plan, storedQuestions[currentQuestionIndex]?.sequence);
+    }
 
     return NextResponse.json({
       success: true,
@@ -119,6 +130,7 @@ export async function GET(
         createdAt: interview.createdAt.toISOString(),
         startedAt: interview.startedAt?.toISOString() ?? null,
         ...(isVoiceSessionClockEnabled() && { voiceClock: voiceClockSnapshot(interview, new Date()) }),
+        ...(hybridVoice && { hybridVoice }),
         questions: uiQuestions,
         currentQuestionIndex,
       },

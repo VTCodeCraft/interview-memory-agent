@@ -267,7 +267,10 @@ export default function NewInterviewPage() {
   const cancelConflictAndStart = async (existingInterviewId: string) => {
     setConflictCancelConfirming(false);
     clearConflict();
-    await cancel(existingInterviewId); // aborts polling + marks it CANCELLED
+    if (!(await cancel(existingInterviewId, true))) {
+      setIsSubmitting(false);
+      return;
+    }
     setIsSubmitting(true);
     const interviewId = await start(lastPayloadRef.current ?? undefined);
     if (interviewId) {

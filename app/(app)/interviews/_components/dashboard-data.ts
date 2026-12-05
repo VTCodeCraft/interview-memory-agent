@@ -1,5 +1,6 @@
 import { API } from "@/lib/utils/constants";
 import type { Report } from "@/types";
+import { parseOrganizationProfile, type OrganizationProfile } from "@/lib/interview/results-cohort";
 
 /**
  * Everything the dashboard shows comes from existing endpoints, unchanged:
@@ -26,6 +27,7 @@ export interface PendingReport {
   role: string;
   company: string | null;
   createdAt: string;
+  organizationProfile?: OrganizationProfile;
 }
 
 export interface DashboardData {
@@ -84,6 +86,7 @@ export async function loadDashboard(): Promise<DashboardData> {
           role: pending.role,
           company: pending.customCompanyName || (pending.company !== "Other" ? pending.company : null),
           createdAt: pending.createdAt,
+          organizationProfile: parseOrganizationProfile(pending.organizationProfile),
         }
       : null,
   };

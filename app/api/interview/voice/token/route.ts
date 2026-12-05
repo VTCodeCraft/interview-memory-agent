@@ -1,4 +1,4 @@
-import { NextRequest, NextResponse } from "next/server";
+import type { NextRequest } from "next/server";
 import { currentUser } from "@clerk/nextjs/server";
 import { prisma } from "@/lib/db/prisma";
 
@@ -6,6 +6,7 @@ import { isDeepgramConfigured } from "@/lib/deepgram/client";
 import { createDeepgramToken } from "@/services/deepgram.service";
 import { success, failure, unauthorized } from "@/lib/utils/api";
 import { markDeepgramStart } from "@/services/pipelineUsage.service";
+import { hasHybridVoicePlan } from "@/lib/interview/hybrid-voice";
 
 const AGENT_TOKEN_TTL_SECONDS = 300;
 
@@ -34,19 +35,23 @@ export async function GET(request: NextRequest) {
       const interview = dbUser
         ? await prisma.interview.findFirst({
             where: { id: interviewId, userId: dbUser.id },
-            select: { questions: true },
+            select: { status: true, questions: true },
           })
         : null;
       if (!interview) {
         return failure("Interview not found", 404);
       }
-      if (clientId) {
-        const parsed = typeof interview.questions === 'object' && interview.questions !== null
-          ? interview.questions as any
-          : {};
-        if (parsed.activeClientId && parsed.activeClientId !== clientId) {
-          return failure("Session taken over by another device", 403);
-        }
+      if (interview.status !== "READY" && interview.status !== "ONGOING") {
+        return failure("Interview is no longer open for voice", 409);
+      }
+      const questions = interview.questions;
+      const activeClientId = questions && typeof questions === "object" && "activeClientId" in questions
+        ? questions.activeClientId : null;
+      const clientMismatch = hasHybridVoicePlan(questions)
+        ? !clientId || activeClientId !== clientId
+        : activeClientId && clientId && activeClientId !== clientId;
+      if (clientMismatch) {
+        return failure("Session taken over by another device", 403);
       }
     }
 

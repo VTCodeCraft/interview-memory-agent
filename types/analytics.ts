@@ -1,6 +1,6 @@
 export interface AnalyticsSummary {
   interviewCount: number;
-  averageScore: number;
+  averageScore: number | null;
   strongestTopics: string[];
   weakestTopics: string[];
 }

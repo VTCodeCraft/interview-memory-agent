@@ -4,6 +4,7 @@ import { useCallback, useRef, useState } from "react";
 import { useInterviewStore } from "@/store/useInterviewStore";
 import { useSettingsStore } from "@/store/useSettingsStore";
 import { API } from "@/lib/utils/constants";
+import { postVoiceMutation } from "../lib/interview/voice-request";
 import type { Answer, Evaluation, Interview } from "@/types";
 
 /** How long to wait between status polls when an interview is GENERATING. */
@@ -72,7 +73,7 @@ export function useInterview() {
    * Pass `targetInterviewId` to cancel an interview that is not loaded in this
    * tab (e.g. the existing interview shown in the 409 conflict modal).
    */
-  const cancel = useCallback(async (targetInterviewId?: string) => {
+  const cancel = useCallback(async (targetInterviewId?: string, takeOver = false) => {
     // ── Abort polling loop instantly (Point 4) ───────────────────────────
     resumeAbortRef.current?.abort();
     resumeAbortRef.current = null;
@@ -92,15 +93,17 @@ export function useInterview() {
 
     if (interviewId) {
       try {
-        await fetch(API.interviewCancel, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ interviewId }),
-        });
+        const clientId = useInterviewStore.getState().clientId;
+        if (takeOver) await postVoiceMutation(`/api/interview/${interviewId}/takeover`, { clientId }, { canRetry: () => false });
+        const response = await postVoiceMutation(API.interviewCancel, { interviewId, clientId });
+        if (response.ok) return true;
       } catch {
-        // best-effort — start will abort stale rows anyway
+        // The interview can still be reopened by its owner after a failed request.
       }
+      setError("Could not cancel this interview. Reopen it to retry.");
+      return false;
     }
+    return true;
   }, [reset]);
 
   /** Create + generate an interview. Resolves to the new interview id on success, else null. */
@@ -207,12 +210,8 @@ export function useInterview() {
     try {
       // Announce takeover of this session to evict ghost tabs
       const clientId = useInterviewStore.getState().clientId;
-      await fetch(`/api/interview/${interviewId}/takeover`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ clientId }),
-        signal,
-      }).catch(() => {});
+      const claim = await postVoiceMutation(`/api/interview/${interviewId}/takeover`, { clientId }, { signal, canRetry: () => false });
+      if (!claim.ok && claim.status !== 404) throw new Error("Could not reconnect to this interview. Try again.");
 
       while (!signal.aborted) {
         const res = await fetch(`/api/interview/${interviewId}`, { signal });
@@ -221,6 +220,7 @@ export function useInterview() {
         // ── Server-side idempotency re-check ──────────────────────────────
         if (!json.success) {
           if (json.code === "INTERVIEW_NOT_RESUMABLE") {
+            if (json.status === "COMPLETED") return "completed" as const;
             // Tab B may have cancelled while Tab A was resuming.
             setError("This interview is no longer available.");
             clearConflict();
@@ -228,6 +228,7 @@ export function useInterview() {
           }
           throw new Error(json.message ?? "Failed to load interview");
         }
+        if (!claim.ok) throw new Error("Could not claim this interview. Reopen it to retry.");
 
         const { data } = json;
 
@@ -269,6 +270,7 @@ export function useInterview() {
           role: data.role,
           status: "in_progress" as any,
           voiceClock: data.voiceClock,
+          hybridVoice: data.hybridVoice,
           questions: (data.questions ?? []).map(mapGeneratedQuestion),
           answers: [],
           createdAt: data.createdAt,

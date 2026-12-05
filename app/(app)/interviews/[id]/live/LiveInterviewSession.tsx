@@ -25,13 +25,14 @@ export default function LiveInterviewSession({ interviewId }: { interviewId: str
   useEffect(() => {
     if (startedRef.current) return;
     startedRef.current = true;
-    void resume(interviewId).finally(() => setLoaded(true));
-  }, [interviewId, resume]);
+    void resume(interviewId).then((result) => {
+      if (result === "completed") router.replace(routeTo.report(interviewId));
+    }).finally(() => setLoaded(true));
+  }, [interviewId, resume, router]);
 
   // "End → End without report": cancel this interview and return to the hub.
   const handleExit = async () => {
-    await cancel(interviewId);
-    router.replace(ROUTES.interviews);
+    if (await cancel(interviewId)) router.replace(ROUTES.interviews);
   };
 
   // Every way out of the room (report hand-off, End without report, takeover)

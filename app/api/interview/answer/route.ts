@@ -66,8 +66,12 @@ export async function POST(request: NextRequest) {
       success: true,
       data: result,
     });
-  } catch (error: any) {
-    if (error.message === "INTERVIEW_NOT_FOUND") {
+  } catch (error: unknown) {
+    const message = error instanceof Error ? error.message : "Failed to save answer";
+    if (message === "HYBRID_VOICE_VERSION_REQUIRED") {
+      return NextResponse.json({ success: false, error: "Use the hybrid voice interview to submit this answer" }, { status: 409 });
+    }
+    if (message === "INTERVIEW_NOT_FOUND") {
       return NextResponse.json(
         { success: false, error: "Interview not found" },
         { status: 404 }
@@ -75,7 +79,7 @@ export async function POST(request: NextRequest) {
     }
 
     return NextResponse.json(
-      { success: false, error: error.message || "Failed to save answer" },
+      { success: false, error: message || "Failed to save answer" },
       { status: 500 }
     );
   }

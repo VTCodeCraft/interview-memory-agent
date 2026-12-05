@@ -1,8 +1,11 @@
 import "server-only";
 
 import { prisma } from "@/lib/db/prisma";
-import { InterviewStatus } from "@prisma/client";
+import { InterviewStatus, Prisma, type Report as StoredReport } from "@prisma/client";
 import type { Evaluation, Report } from "@/types";
+import { readReportAssessment } from "../lib/interview/report-assessment";
+import { interviewsAfterMemoryReset } from "../lib/cognee/memory-window";
+import { readReportOrganizationScope, type OrganizationProfile } from "../lib/interview/results-cohort";
 
 export interface PendingReportInterview {
   interviewId: string;
@@ -11,6 +14,7 @@ export interface PendingReportInterview {
   customCompanyName: string | null;
   status: string;
   createdAt: string;
+  organizationProfile?: OrganizationProfile;
 }
 
 /**
@@ -21,11 +25,13 @@ export interface PendingReportInterview {
  */
 export async function getPendingReportInterview(
   userId: string,
+  memoryResetAt: Date | null = null,
 ): Promise<PendingReportInterview | null> {
   const job = await prisma.reportGenerationJob.findFirst({
     where: {
       userId,
       status: { in: ["PENDING", "PROCESSING"] },
+      ...(memoryResetAt && { interview: interviewsAfterMemoryReset(memoryResetAt) }),
     },
     orderBy: { createdAt: "desc" },
     include: {
@@ -35,6 +41,7 @@ export async function getPendingReportInterview(
           role: true,
           company: true,
           customCompanyName: true,
+          questions: true,
           status: true,
           createdAt: true,
         }
@@ -52,6 +59,7 @@ export async function getPendingReportInterview(
     customCompanyName: interview.customCompanyName,
     status: interview.status,
     createdAt: interview.createdAt.toISOString(),
+    organizationProfile: readReportOrganizationScope(interview.questions)?.organizationProfile,
   };
 }
 
@@ -59,63 +67,40 @@ export async function getPendingReportInterview(
 export async function saveReport(
   userId: string,
   interviewId: string,
-  evaluation: Omit<Evaluation, "id" | "interviewId" | "createdAt">
+  evaluation: Omit<Evaluation, "id" | "interviewId" | "createdAt">,
+  db: Pick<Prisma.TransactionClient, "report"> = prisma,
 ): Promise<Report> {
-  const report = await prisma.report.upsert({
+  const data = {
+    overallScore: evaluation.overallScore,
+    technicalScore: evaluation.technicalScore,
+    communicationScore: evaluation.communicationScore,
+    confidenceScore: evaluation.confidenceScore,
+    behavioralScore: evaluation.behavioralScore,
+    problemSolvingScore: evaluation.problemSolvingScore,
+    strengths: evaluation.strengths,
+    weaknesses: evaluation.weaknesses,
+    missingTopics: evaluation.missingTopics,
+    recommendations: evaluation.recommendations,
+    assessment: evaluation.assessment ?? Prisma.DbNull,
+  };
+  const report = await db.report.upsert({
     where: { interviewId },
-    create: {
-      interviewId,
-      overallScore: evaluation.overallScore,
-      technicalScore: evaluation.technicalScore,
-      communicationScore: evaluation.communicationScore,
-      confidenceScore: evaluation.confidenceScore,
-      behavioralScore: evaluation.behavioralScore,
-      problemSolvingScore: evaluation.problemSolvingScore,
-      strengths: evaluation.strengths,
-      weaknesses: evaluation.weaknesses,
-      missingTopics: evaluation.missingTopics,
-      recommendations: evaluation.recommendations,
-    },
-    update: {
-      overallScore: evaluation.overallScore,
-      technicalScore: evaluation.technicalScore,
-      communicationScore: evaluation.communicationScore,
-      confidenceScore: evaluation.confidenceScore,
-      behavioralScore: evaluation.behavioralScore,
-      problemSolvingScore: evaluation.problemSolvingScore,
-      strengths: evaluation.strengths,
-      weaknesses: evaluation.weaknesses,
-      missingTopics: evaluation.missingTopics,
-      recommendations: evaluation.recommendations,
-    },
+    create: { interviewId, ...data },
+    update: data,
   });
 
-  return {
-    id: report.id,
-    interviewId: report.interviewId,
-    userId,
-    evaluation: {
-      id: report.id,
-      interviewId: report.interviewId,
-      overallScore: report.overallScore,
-      technicalScore: report.technicalScore,
-      communicationScore: report.communicationScore,
-      confidenceScore: report.confidenceScore,
-      behavioralScore: report.behavioralScore,
-      problemSolvingScore: report.problemSolvingScore,
-      strengths: report.strengths,
-      weaknesses: report.weaknesses,
-      missingTopics: report.missingTopics,
-      recommendations: report.recommendations,
-      questionFeedback: evaluation.questionFeedback,
-      createdAt: report.createdAt.toISOString(),
-    },
-    createdAt: report.createdAt.toISOString(),
-  };
+  const saved = prismaReportToReport(report, userId);
+  saved.evaluation.questionFeedback = evaluation.questionFeedback;
+  return saved;
 }
 
-function prismaReportToReport(report: any, userId: string): Report {
+type ReportWithContext = StoredReport & { interview?: Prisma.InterviewGetPayload<{ select: typeof INTERVIEW_SELECT }> };
+
+function prismaReportToReport(report: ReportWithContext, userId: string): Report {
   const interview = report.interview;
+  const assessment = readReportAssessment(report.assessment);
+  const storedAssessment = report.assessment;
+  const version = storedAssessment && typeof storedAssessment === "object" && "version" in storedAssessment && typeof storedAssessment.version === "number" ? storedAssessment.version : 0;
   return {
     id: report.id,
     interviewId: report.interviewId,
@@ -130,6 +115,7 @@ function prismaReportToReport(report: any, userId: string): Report {
           difficulty: interview.difficulty,
           startedAt: interview.startedAt ? interview.startedAt.toISOString() : null,
           endedAt: interview.endedAt ? interview.endedAt.toISOString() : null,
+          ...readReportOrganizationScope(interview.questions),
         }
       : undefined,
     evaluation: {
@@ -145,7 +131,11 @@ function prismaReportToReport(report: any, userId: string): Report {
       weaknesses: report.weaknesses,
       missingTopics: report.missingTopics,
       recommendations: report.recommendations,
-      questionFeedback: [],
+      ...(assessment && { assessment }),
+      ...(storedAssessment != null && { assessmentVersion: version }),
+      questionFeedback: assessment?.turns.flatMap((turn) => turn.status === "assessed"
+        ? [{ sequence: turn.sequence, question: turn.question, score: turn.score / 10, feedback: turn.feedback }]
+        : []) ?? [],
       createdAt: report.createdAt.toISOString(),
     },
     createdAt: report.createdAt.toISOString(),
@@ -162,11 +152,12 @@ const INTERVIEW_SELECT = {
   difficulty: true,
   startedAt: true,
   endedAt: true,
+  questions: true,
 } as const;
 
-export async function listReports(userId: string): Promise<Report[]> {
+export async function listReports(userId: string, memoryResetAt: Date | null = null): Promise<Report[]> {
   const reports = await prisma.report.findMany({
-    where: { interview: { userId } },
+    where: { interview: { userId, ...interviewsAfterMemoryReset(memoryResetAt) } },
     include: { interview: { select: INTERVIEW_SELECT } },
     orderBy: { createdAt: "desc" },
   });

@@ -23,7 +23,6 @@ import {
   getCurrentPricingVersion,
   PIPELINE_VERSION,
 } from "@/lib/ai/pricing";
-import { recall } from "@/services/cognee.service";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Types
@@ -264,24 +263,24 @@ export async function markReportGenerationStart(interviewId: string): Promise<vo
 
 export async function markReportGenerationSuccess(
   interviewId: string,
-  usage: GeminiUsageMetadata,
+  usage: GeminiUsageMetadata | null,
   reportSizeBytes: number,
   durationMs: number,
 ): Promise<void> {
-  const cost = calculateGeminiCost(usage.model, usage.inputTokens, usage.outputTokens);
+  const cost = usage ? calculateGeminiCost(usage.model, usage.inputTokens, usage.outputTokens) : null;
 
   await updateStage(interviewId, {
     reportGenerationStatus: PipelineStatus.SUCCESS,
     reportGenerationCompletedAt: new Date(),
     reportGenerationDurationMs: durationMs,
-    reportGeminiModel: usage.model,
-    reportInputTokens: usage.inputTokens,
-    reportOutputTokens: usage.outputTokens,
-    reportTotalTokens: usage.totalTokens,
+    reportGeminiModel: usage?.model ?? null,
+    reportInputTokens: usage?.inputTokens ?? 0,
+    reportOutputTokens: usage?.outputTokens ?? 0,
+    reportTotalTokens: usage?.totalTokens ?? 0,
     reportSizeBytes,
-    reportInputCostUsd: new Prisma.Decimal(cost.inputCostUsd),
-    reportOutputCostUsd: new Prisma.Decimal(cost.outputCostUsd),
-    reportTotalCostUsd: new Prisma.Decimal(cost.totalCostUsd),
+    reportInputCostUsd: new Prisma.Decimal(cost?.inputCostUsd ?? 0),
+    reportOutputCostUsd: new Prisma.Decimal(cost?.outputCostUsd ?? 0),
+    reportTotalCostUsd: new Prisma.Decimal(cost?.totalCostUsd ?? 0),
   });
 }
 
@@ -573,18 +572,24 @@ export async function finalizeUsage(
  */
 export async function hasCogneeMemory(userId: string): Promise<boolean> {
   try {
+    const user = await prisma.user.findUnique({ where: { id: userId }, select: { cogneeMemoryResetAt: true } });
+    if (!user) return false;
+    const resetAt = user.cogneeMemoryResetAt;
     // Check our own DB first (faster, no Cognee network call)
     const successfulSave = await prisma.interviewPipelineUsage.findFirst({
       where: {
         userId,
         cogneeSaveStatus: PipelineStatus.SUCCESS,
+        ...(resetAt && { cogneeSaveCompletedAt: { gt: resetAt } }),
       },
       select: { id: true },
     });
     if (successfulSave) return true;
+    if (resetAt) return false;
 
     // Fallback: ask Cognee directly for a lightweight recall
     // A non-empty result means memory exists even if our DB record is missing
+    const { recall } = await import("@/services/cognee.service");
     const result = await recall("interview history", userId);
     return Array.isArray(result) && result.length > 0;
   } catch {

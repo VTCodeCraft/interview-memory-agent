@@ -34,6 +34,7 @@ export interface AgentConnectionHandlers {
 
 export class AgentConnection {
   private socket: WebSocket | null = null;
+  private rejectOpening: ((error: Error) => void) | null = null;
   private readonly handlers: AgentConnectionHandlers;
 
   constructor(handlers: AgentConnectionHandlers = {}) {
@@ -43,13 +44,13 @@ export class AgentConnection {
   /** Open the socket with the minted access token. Resolves once OPEN. */
   connect(accessToken: string): Promise<void> {
     return new Promise((resolve, reject) => {
-      let settled = false;
       const socket = new WebSocket(AGENT_CONVERSE_URL, ["bearer", accessToken]);
       socket.binaryType = "arraybuffer";
       this.socket = socket;
+      this.rejectOpening = reject;
 
       socket.onopen = () => {
-        settled = true;
+        this.rejectOpening = null;
         this.handlers.onOpen?.();
         resolve();
       };
@@ -74,14 +75,14 @@ export class AgentConnection {
       };
 
       socket.onerror = (event) => {
+        this.rejectOpening?.(new Error("Voice Agent WebSocket connection failed"));
+        this.rejectOpening = null;
         this.handlers.onError?.(event);
-        if (!settled) {
-          settled = true;
-          reject(new Error("Voice Agent WebSocket connection failed"));
-        }
       };
 
       socket.onclose = (event) => {
+        this.rejectOpening?.(new Error("Voice Agent WebSocket closed before opening"));
+        this.rejectOpening = null;
         this.handlers.onClose?.(event);
       };
     });
@@ -130,6 +131,8 @@ export class AgentConnection {
   close(): void {
     const socket = this.socket;
     if (!socket) return;
+    this.rejectOpening?.(new Error("Voice Agent connection was cancelled"));
+    this.rejectOpening = null;
     socket.onopen = null;
     socket.onmessage = null;
     socket.onerror = null;

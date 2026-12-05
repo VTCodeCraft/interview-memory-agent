@@ -4,6 +4,7 @@ import { currentUser } from "@clerk/nextjs/server";
 import type { UserJSON } from "@clerk/nextjs/server";
 import { prisma } from "@/lib/db";
 import { forget } from "@/services/cognee.service";
+import { withUserMemoryLock } from "../cognee/memory-lock";
 
 type ClerkUserLike = {
   id: string;
@@ -196,7 +197,7 @@ export async function deleteClerkUserFromDatabase(clerkId: string) {
         userId: user.id,
         clerkId,
       });
-      await forget(user.id);
+      await withUserMemoryLock(user.id, () => forget(user.id));
       console.log("[Cognee] Cognee memory deleted for user", {
         userId: user.id,
       });

@@ -1,4 +1,6 @@
 import type { ID } from "./index";
+import type { ReportAssessment } from "../lib/interview/report-assessment";
+import type { ReportOrganizationScope } from "../lib/interview/results-cohort";
 
 export interface QuestionFeedback {
   sequence: number;
@@ -40,12 +42,14 @@ export interface HistoricalProgress {
 export interface Evaluation {
   id: ID;
   interviewId: ID;
-  overallScore: number;
-  technicalScore: number;
-  communicationScore: number;
-  confidenceScore: number;
-  behavioralScore: number;
-  problemSolvingScore: number;
+  overallScore: number | null;
+  technicalScore: number | null;
+  communicationScore: number | null;
+  confidenceScore: number | null;
+  behavioralScore: number | null;
+  problemSolvingScore: number | null;
+  assessment?: ReportAssessment;
+  assessmentVersion?: number;
   strengths: string[];
   weaknesses: string[];
   missingTopics: string[];
@@ -59,7 +63,7 @@ export interface Evaluation {
   historicalProgress?: HistoricalProgress;
 }
 
-export interface ReportInterviewContext {
+export interface ReportInterviewContext extends Partial<ReportOrganizationScope> {
   role: string;
   company: string | null;
   companyType: string | null;

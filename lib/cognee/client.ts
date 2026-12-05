@@ -19,6 +19,7 @@ type RequestOptions = {
   method?: "GET" | "POST";
   body?: unknown;
   formData?: FormData;
+  signal?: AbortSignal;
 };
 
 const REQUIRED_ENV_KEYS = [
@@ -100,6 +101,7 @@ export class CogneeClient {
         options.formData ??
         (options.body ? JSON.stringify(options.body) : undefined),
       cache: "no-store",
+      signal: options.signal,
     });
 
     const responseBody = await parseResponseBody(response);

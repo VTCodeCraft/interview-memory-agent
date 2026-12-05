@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { Evaluation } from "@/types";
-import { categoryScores, feedbackSections, interviewTitle, overallScore, stateContent, type PendingView } from "./report-view";
+import { categoryScores, feedbackSections, interviewTitle, overallScore, stateContent, unassessedCategories, type PendingView } from "./report-view";
 
 function evaluation(overrides: Partial<Evaluation> = {}): Evaluation {
   return {
@@ -29,7 +29,7 @@ describe("scores", () => {
   it("returns the overall score only when it is a number", () => {
     expect(overallScore(evaluation())).toBe(74);
     expect(overallScore(evaluation({ overallScore: Number.NaN }))).toBeNull();
-    expect(overallScore(evaluation({ overallScore: null as unknown as number }))).toBeNull();
+    expect(overallScore(evaluation({ overallScore: null }))).toBeNull();
     expect(overallScore(undefined)).toBeNull();
   });
 
@@ -44,9 +44,19 @@ describe("scores", () => {
   });
 
   it("leaves out categories that are missing or not numbers", () => {
-    const partial = evaluation({ behavioralScore: null as unknown as number, confidenceScore: Number.NaN });
+    const partial = evaluation({ behavioralScore: null, confidenceScore: Number.NaN });
     expect(categoryScores(partial).map((c) => c.label)).toEqual(["Technical", "Communication", "Problem solving"]);
     expect(categoryScores(undefined)).toEqual([]);
+  });
+
+  it("shows unassessed hybrid dimensions separately from a genuine zero", () => {
+    const hybrid = evaluation({ overallScore: null, technicalScore: 0, confidenceScore: null, assessment: {
+      version: 2,
+      turns: [{ sequence: 1, category: "Ownership", skill: "Incident response", question: null, score: null, feedback: null, status: "not_asked" }],
+    } });
+    expect(categoryScores(hybrid)).toContainEqual({ key: "technicalScore", label: "Technical", score: 0 });
+    expect(unassessedCategories(hybrid).map(({ key }) => key)).toEqual(["confidenceScore"]);
+    expect(unassessedCategories(evaluation({ confidenceScore: null }))).toEqual([]);
   });
 });
 

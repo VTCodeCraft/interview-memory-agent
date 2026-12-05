@@ -24,6 +24,8 @@ import {
   classifyFailureReason,
 } from "@/services/pipelineUsage.service";
 import { sanitizeError } from "@/lib/ai/pricing";
+import { hasHybridVoicePlan, readHybridVoicePlan } from "../lib/interview/hybrid-voice";
+import { evaluateHybridAssessment, hybridEvaluationPrompt, prepareHybridAssessment } from "../lib/interview/hybrid-assessment";
 
 /** Evaluate answered questions and return a structured evaluation. */
 export async function evaluateInterview(params: {
@@ -56,6 +58,27 @@ export async function evaluateInterview(params: {
 
   if (!interview) {
     throw new Error("INTERVIEW_NOT_FOUND");
+  }
+
+  if (hasHybridVoicePlan(interview.questions)) {
+    const plan = readHybridVoicePlan(interview.questions);
+    if (!plan) throw new Error("Invalid or unsupported hybrid evaluation plan");
+    const input = prepareHybridAssessment(plan, interview.answer?.answers);
+    const startedAt = Date.now();
+    await markReportGenerationStart(interviewId);
+    try {
+      const completion = input.evidence.length ? await geminiCompleteWithUsage(
+        hybridEvaluationPrompt,
+        JSON.stringify({ role: interview.role, turns: input.evidence }),
+        { json: true },
+      ) : null;
+      const scored = evaluateHybridAssessment(input, completion ? parseJSON<unknown>(completion.text) : { turns: [] });
+      await markReportGenerationSuccess(interviewId, completion, Buffer.byteLength(JSON.stringify(scored), "utf8"), Date.now() - startedAt);
+      return { id: uid("eval"), interviewId, createdAt: new Date().toISOString(), ...scored };
+    } catch (error) {
+      await markReportGenerationFailed(interviewId, Date.now() - startedAt, classifyFailureReason(error), sanitizeError(error));
+      throw error;
+    }
   }
 
   // ── Phase 6: Recall historical memory before evaluation ──────────────────
