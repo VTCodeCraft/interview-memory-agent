@@ -1,12 +1,12 @@
 # Owner B implementation plan
 
-Owner B owns the interview from `READY` through voice, completion, evaluation, reports, analytics, and memory updates. Owner A owns everything that prepares a candidate and writes `READY`. The product design and acceptance criteria remain in [plan.md](../plan.md#8-two-feature-owners-and-the-merge-plan).
+Owner B completed B0–B3.3, from `READY` through voice, completion, evaluation, reports, analytics, and memory updates. Owner A owns candidate preparation and the B4 integration and release verification. The product design and acceptance criteria remain in [plan.md](../plan.md#8-two-feature-owners-and-the-merge-plan).
 
 ## Branches and integration
 
-- Owner B bases work on `origin/Development`. Develop each slice on a branch cut from its current tip. Publish reviewed, verified work only to `origin/Development`.
-- Owner A’s work lands on `upstream/Development`. Treat it as read-only from Owner B’s workstream. Both owners merge the branches after both features pass their own acceptance checks and agree on the integration changes.
-- Keep comprehensive enrollment gated until the combined setup, runtime, and report flow passes. Apply Owner B migrations to the local Docker clone while both owners develop. Review the combined schema when the branches merge and apply the shared Neon migration after that review and before deploying the generated Prisma client.
+- Owner B published B0–B3.3 to `origin/Development` at `49af609`. A’s strategy PR landed first, then B’s work merged into `upstream/Development` at `8c722c0`.
+- Owner A continues the preparation and setup phases from `upstream/Development`, integrates the real `READY` output with the voice runtime, then runs B4.
+- Keep comprehensive enrollment gated until the combined setup, runtime, and report flow passes. Verify migrations on local Docker or isolated staging. Apply migrations to shared Neon only after the combined schema and migration order are separately reviewed and approved, before deploying the generated Prisma client.
 
 ## B0. Isolate evaluation and establish the baseline
 
@@ -26,7 +26,7 @@ Resume orders stored questions by sequence and selects the first sequence withou
 2. Reload and takeover keep the original deadline. The existing `startedAt` still records the first saved answer. The pilot records the deadline and includes it in the resume response. Timer display and expiry handling land in B2. Failed clock registration leaves the current legacy interview flow running and a new connection can retry.
 3. Run `npx vitest run app/api/interview/voice/ready/route.test.ts` with `RUN_LOCAL_VOICE_CLOCK_TEST=true` to verify concurrent ready requests, ownership, terminal status and takeover against Owner B's Docker clone. The fixture uses synthetic records and mocked Clerk authentication. The normal Vitest suite exercises the mocked audio startup and resume snapshot.
 
-Before integration, agree on a synthetic comprehensive `READY` fixture with Owner A. It needs an owned interview ID, strategy version, opening question, coverage and difficulty constraints, backup references and duration limit. Replace the pilot budget with that duration when integrating the new format. Confirm how an in-flight answer is handled at expiry before enforcing the deadline.
+For final integration, Owner A uses the existing [synthetic `READY` fixture](../lib/interview/__fixtures__/hybrid-ready.ts) to check the real preparation output. Confirm the owned interview ID, strategy version, opening question, coverage and difficulty constraints, backup references and duration limit. Use the prepared duration in the live clock and verify how an in-flight answer is handled at expiry.
 
 ## B2. Run hybrid turns end to end
 
@@ -44,6 +44,9 @@ Before integration, agree on a synthetic comprehensive `READY` fixture with Owne
 
 ## B4. Verify integration and release readiness
 
-1. In staging, open a newly prepared Owner A interview as a real signed-in user. Cover voice start, dynamic turns, fallback, takeover, completion, the worker, report, memory and the next interview. Test a legacy session and a legacy queued report through the same build.
-2. Measure answer-end to audio latency, early cutoffs, fallback frequency, coverage, transcript/report alignment and billed session cost. Record which results came from mocks, real devices and live providers.
-3. Exercise rollback with active interviews and report jobs. Run the full test suite and production build. Review both feature branches together before merging or enabling enrollment.
+Owner A runs B4 after completing setup and preparation. Live, signed-in verification is pending. The merge verification used synthetic fixtures, mocked providers and local Docker persistence.
+
+1. In isolated staging, open a newly prepared interview on a real device as a signed-in user. Use live Deepgram, Gemini and Cognee. Cover adaptive questions, prepared fallbacks for quiet candidates, optional unscored discussion when coverage and time allow, interruption, reconnect or takeover, and deadline expiry.
+2. Verify the worker and report against the exact spoken questions and assessed evidence. Verify the Cognee write and recalled findings in the next interview. Run a legacy session and legacy queued report through the same build. Exercise report-job failures and retries.
+3. Measure answer-end to audio latency, early cutoffs, fallback frequency, coverage, transcript/report alignment and billed session cost. Record which results came from mocks, real devices and live providers.
+4. Exercise rollback with active interviews and report jobs. Run the full test suite and production build. Review the results together before enabling enrollment.
