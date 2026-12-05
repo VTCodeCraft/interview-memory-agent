@@ -6,7 +6,7 @@ Owner B owns the interview from `READY` through voice, completion, evaluation, r
 
 - Owner B bases work on `origin/Development`. Develop each slice on a branch cut from its current tip. Publish reviewed, verified work only to `origin/Development`.
 - Owner A’s work lands on `upstream/Development`. Treat it as read-only from Owner B’s workstream. Both owners merge the branches after both features pass their own acceptance checks and agree on the integration changes.
-- Keep comprehensive enrollment gated until the combined setup, runtime, and report flow passes. Coordinate shared schema edits before implementing each migration. Apply production migrations only under the existing separate approval.
+- Keep comprehensive enrollment gated until the combined setup, runtime, and report flow passes. Apply Owner B migrations to the local Docker clone while both owners develop. Review the combined schema when the branches merge and apply the shared Neon migration after that review and before deploying the generated Prisma client.
 
 ## B0. Isolate evaluation and establish the baseline
 
@@ -16,9 +16,17 @@ Owner B owns the interview from `READY` through voice, completion, evaluation, r
 
 ## B1. Own the voice-ready handoff and session clock
 
-1. Agree with Owner A on a shared `READY` fixture for legacy and comprehensive interviews. The comprehensive fixture captures the opening, plan/version, allowed categories, remaining coverage, backup question references and interview limits. Keep it synthetic. B can build and verify against the fixture while A builds the producer.
-2. Add version-aware live snapshot and voice-ready handling. Record the first valid voice start and authoritative deadline once. Resume from the persisted pending question and deadline after refresh or takeover. Preserve legacy `startedAt` semantics and version dispatch.
-3. Verify ownership and active-client checks, duplicate ready callbacks, elapsed deadlines, interrupted connections and legacy resume behavior. Keep the new path gated. Finalize storage details only after the shared contract and additive schema are reviewed.
+### B1.1. Sequence-based recovery
+
+Resume orders stored questions by sequence and selects the first sequence without a saved answer. Live advancement uses the same rule after saving an answer. If all answers were saved before reload, the live room uses the existing report handoff without opening another Deepgram socket. Tests cover synthetic legacy arrays, current envelopes, stale/duplicate answer entries, ownership and the end-of-list marker.
+
+### B1.2. Comprehensive handoff and persisted clock
+
+1. The local pilot uses synthetic `READY` interviews and `ENABLE_VOICE_SESSION_CLOCK=true` in `.env.local`. After Deepgram accepts its settings, the microphone starts and browser audio is usable, the room reports readiness. The server checks the interview owner and active tab, locks the row, then writes `voiceStartedAt` and `voiceDeadlineAt` once. The pilot budget is 15 minutes.
+2. Reload and takeover keep the original deadline. The existing `startedAt` still records the first saved answer. The pilot records the deadline and includes it in the resume response. Timer display and expiry handling land in B2. Failed clock registration leaves the current legacy interview flow running and a new connection can retry.
+3. Run `npx vitest run app/api/interview/voice/ready/route.test.ts` with `RUN_LOCAL_VOICE_CLOCK_TEST=true` to verify concurrent ready requests, ownership, terminal status and takeover against Owner B's Docker clone. The fixture uses synthetic records and mocked Clerk authentication. The normal Vitest suite exercises the mocked audio startup and resume snapshot.
+
+Before integration, agree on a synthetic comprehensive `READY` fixture with Owner A. It needs an owned interview ID, strategy version, opening question, coverage and difficulty constraints, backup references and duration limit. Replace the pilot budget with that duration when integrating the new format. Confirm how an in-flight answer is handled at expiry before enforcing the deadline.
 
 ## B2. Run hybrid turns end to end
 

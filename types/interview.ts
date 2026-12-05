@@ -1,4 +1,5 @@
 import type { ID } from "./index";
+import type { VoiceSessionClock } from "@/lib/interview/voice-clock";
 
 export type InterviewStatus = "pending" | "in_progress" | "completed" | "aborted";
 export type QuestionType = "behavioral" | "technical" | "system_design" | "coding";
@@ -27,6 +28,8 @@ export interface Interview {
   userId: ID;
   role: string;
   status: InterviewStatus;
+  /** Omitted when the voice clock pilot is disabled, null before voice is ready. */
+  voiceClock?: VoiceSessionClock | null;
   questions: InterviewQuestion[];
   answers: Answer[];
   createdAt: string;

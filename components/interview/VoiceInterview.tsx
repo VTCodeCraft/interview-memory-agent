@@ -71,6 +71,7 @@ export default function VoiceInterview({ interview, onExit }: VoiceInterviewProp
     queueMicrotask(() => {
       void start({
         id: interview.id,
+        clockEnabled: interview.voiceClock !== undefined,
         questions: (interview.questions ?? []).map((q) => ({
           sequence: q.sequence,
           ttsTranscript: q.ttsTranscript,

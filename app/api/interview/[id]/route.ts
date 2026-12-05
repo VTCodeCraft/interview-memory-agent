@@ -1,7 +1,14 @@
-import { NextRequest, NextResponse } from "next/server";
+import { type NextRequest, NextResponse } from "next/server";
 import { auth } from "@clerk/nextjs/server";
 import { prisma } from "@/lib/db/prisma";
 import { InterviewStatus } from "@prisma/client";
+import { isVoiceSessionClockEnabled, voiceClockSnapshot } from "../../../../lib/interview/voice-clock";
+import {
+  pendingVoiceQuestionIndex,
+  readStoredAnswerSequences,
+  readStoredVoiceQuestions,
+  type StoredVoiceQuestion,
+} from "../../../../lib/interview/voice-progress";
 
 /** Statuses that can never be resumed — return INTERVIEW_NOT_RESUMABLE. */
 const NON_RESUMABLE: InterviewStatus[] = [
@@ -10,20 +17,7 @@ const NON_RESUMABLE: InterviewStatus[] = [
   InterviewStatus.CANCELLED,
 ];
 
-type StoredQuestion = {
-  sequence: number;
-  category: string;
-  difficulty: string;
-  displayQuestion: string;
-  ttsTranscript: string;
-  expectedDiscussion: string | null;
-};
-
-type StoredAnswersBlob = {
-  answers: Array<{ sequence: number; [key: string]: unknown }>;
-};
-
-function toUiQuestion(interviewId: string, q: StoredQuestion) {
+function toUiQuestion(interviewId: string, q: StoredVoiceQuestion) {
   return {
     id: `${interviewId}-${q.sequence}`,
     sequence: q.sequence,
@@ -31,24 +25,8 @@ function toUiQuestion(interviewId: string, q: StoredQuestion) {
     prompt: q.displayQuestion,
     ttsTranscript: q.ttsTranscript || q.displayQuestion,
     expectedPoints: q.expectedDiscussion ? [q.expectedDiscussion] : [],
-    difficulty: q.difficulty?.toLowerCase() || "medium",
+    difficulty: q.difficulty.toLowerCase() || "medium",
   };
-}
-
-function extractQuestions(raw: unknown): StoredQuestion[] {
-  if (!raw) return [];
-  if (Array.isArray(raw)) return raw as StoredQuestion[];
-  if (typeof raw === "object" && raw !== null && "questions" in raw) {
-    const questions = (raw as { questions: unknown }).questions;
-    return Array.isArray(questions) ? (questions as StoredQuestion[]) : [];
-  }
-  return [];
-}
-
-function extractAnsweredCount(raw: unknown): number {
-  if (!raw || typeof raw !== "object" || !("answers" in raw)) return 0;
-  const blob = raw as StoredAnswersBlob;
-  return Array.isArray(blob.answers) ? blob.answers.length : 0;
 }
 
 /**
@@ -119,15 +97,15 @@ export async function GET(
     }
 
     // ── Build UI-ready question list ──────────────────────────────────────
-    const storedQuestions = extractQuestions(interview.questions);
+    const storedQuestions = readStoredVoiceQuestions(interview.questions);
     const uiQuestions = storedQuestions.map((q) =>
       toUiQuestion(interview.id, q),
     );
 
-    // ── Compute resume position ───────────────────────────────────────────
-    // currentQuestionIndex = number of answers already saved.
-    // Note: a future branching/skip system may need an explicit DB field here.
-    const currentQuestionIndex = extractAnsweredCount(interview.answer?.answers);
+    const currentQuestionIndex = pendingVoiceQuestionIndex(
+      storedQuestions,
+      readStoredAnswerSequences(interview.answer?.answers),
+    );
 
     return NextResponse.json({
       success: true,
@@ -140,6 +118,7 @@ export async function GET(
         interviewType: interview.interviewType,
         createdAt: interview.createdAt.toISOString(),
         startedAt: interview.startedAt?.toISOString() ?? null,
+        ...(isVoiceSessionClockEnabled() && { voiceClock: voiceClockSnapshot(interview, new Date()) }),
         questions: uiQuestions,
         currentQuestionIndex,
       },

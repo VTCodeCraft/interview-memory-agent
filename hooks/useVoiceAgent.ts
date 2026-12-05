@@ -137,6 +137,7 @@ function isSkipRequest(text: string): boolean {
  */
 interface VoiceInterviewInput {
   id: string;
+  clockEnabled?: boolean;
   questions: { sequence: number; ttsTranscript?: string; prompt?: string }[];
 }
 
@@ -1112,13 +1113,19 @@ export function useVoiceAgent(): UseVoiceAgentReturn {
         return { ok: false, error: "No questions to conduct" };
       }
 
+      if (useInterviewStore.getState().currentIndex === questionsRef.current.length) {
+        store.getState().setProgress(questionsRef.current.length, questionsRef.current.length);
+        transition("WAIT_FOR_BACKEND", "all answers were saved before reconnect");
+        return { ok: true };
+      }
+
       transition("CONNECTING", "starting voice session");
 
       // 1. Mint a short-lived access token.
+      const clientId = useInterviewStore.getState().clientId;
       let token: string;
       try {
         log("start: fetching voice token...");
-        const clientId = useInterviewStore.getState().clientId;
         const url = `${API.interviewVoiceToken}?interviewId=${interview.id}&clientId=${clientId}`;
         const res = await fetch(url);
         const json = await res.json();
@@ -1147,10 +1154,38 @@ export function useVoiceAgent(): UseVoiceAgentReturn {
       // now so a browser-paused context is detected before the agent speaks.
       const player = new PcmPlayer(AGENT_OUTPUT_SAMPLE_RATE);
       playerRef.current = player;
-      player.prepare(refreshAudioBlocked);
+      let settingsApplied = false;
+      let microphoneStarted = false;
+      let clockReported = false;
+
+      function reportVoiceReady() {
+        if (!interview.clockEnabled || clockReported || finishedRef.current || connRef.current !== conn) return;
+        if (!settingsApplied || !microphoneStarted || player.suspended || micRef.current?.suspended) return;
+
+        clockReported = true;
+        void fetch(API.interviewVoiceReady, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ interviewId: interview.id, clientId }),
+          keepalive: true,
+        }).then((response) => {
+          if (!response.ok) warn("Voice clock registration failed", response.status);
+        }).catch(() => warn("Voice clock registration failed"));
+      }
+
+      function handleAudioStateChange() {
+        refreshAudioBlocked();
+        reportVoiceReady();
+      }
 
       const conn = new AgentConnection({
-        onMessage: handleMessage,
+        onMessage: (message) => {
+          if (message.type === "SettingsApplied") {
+            settingsApplied = true;
+            reportVoiceReady();
+          }
+          handleMessage(message);
+        },
         onAudio: (chunk) => {
           if (currentAgentSpeechAllowedRef.current) {
             player.enqueue(chunk);
@@ -1172,6 +1207,7 @@ export function useVoiceAgent(): UseVoiceAgentReturn {
         },
       });
       connRef.current = conn;
+      player.prepare(handleAudioStateChange);
 
       try {
         log("start: connecting WebSocket...");
@@ -1220,11 +1256,12 @@ export function useVoiceAgent(): UseVoiceAgentReturn {
         const mic = new MicRecorder({
           targetSampleRate: AGENT_INPUT_SAMPLE_RATE,
           onChunk: (chunk) => conn.sendMedia(chunk),
-          onStateChange: refreshAudioBlocked,
+          onStateChange: handleAudioStateChange,
         });
         micRef.current = mic;
         await mic.start();
-        refreshAudioBlocked();
+        microphoneStarted = true;
+        handleAudioStateChange();
         log("start: microphone active", mic.suspended ? "(paused by the browser until the page is clicked)" : "");
       } catch (err) {
         const name = err instanceof DOMException ? err.name : "";

@@ -59,6 +59,7 @@ export const API = {
 
   // Voice Agent (V2) — persistent Deepgram Voice Agent interview.
   interviewVoiceToken: "/api/interview/voice/token",
+  interviewVoiceReady: "/api/interview/voice/ready",
   interviewVoiceAnswer: "/api/interview/voice/answer",
   pendingReport: "/api/interview/pending-report",
   speech: "/api/speech/transcribe",

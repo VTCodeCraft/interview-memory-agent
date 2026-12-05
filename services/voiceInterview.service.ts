@@ -3,6 +3,8 @@ import "server-only";
 import { prisma } from "@/lib/db/prisma";
 import { saveInterviewAnswer } from "@/services/answer.service";
 import { accumulateDeepgramAudio } from "@/services/pipelineUsage.service";
+import { VOICE_SESSION_DURATION_MS, voiceClockSnapshot, type VoiceSessionClock } from "../lib/interview/voice-clock";
+import { pendingVoiceQuestionIndex, readStoredVoiceQuestions, type StoredVoiceQuestion } from "../lib/interview/voice-progress";
 
 
 /**
@@ -12,20 +14,6 @@ import { accumulateDeepgramAudio } from "@/services/pipelineUsage.service";
  * just-completed question, then returns the next Gemini-generated question (or a
  * `done` flag) so the client can inject it into the same live agent session.
  */
-
-/** Question shape stored in `Interview.questions` JSON (see interview.service.ts). */
-type StoredInterviewQuestion = {
-  sequence: number;
-  category: string;
-  difficulty: string;
-  displayQuestion: string;
-  ttsTranscript: string;
-  expectedDiscussion: string | null;
-};
-
-type StoredQuestionsBlob = {
-  questions: StoredInterviewQuestion[];
-};
 
 /** Question shape returned to the client for the voice session. */
 export interface VoiceQuestion {
@@ -42,7 +30,7 @@ export interface VoiceQuestion {
 }
 
 export interface AdvanceTurnResult {
-  /** True when the just-answered question was the last one. */
+  /** True when there are no unanswered questions left. */
   done: boolean;
   /** Zero-based index of `nextQuestion` (or the total when done). */
   index: number;
@@ -60,30 +48,52 @@ export interface SaveAnswerAndAdvanceInput {
   durationSec?: number;
 }
 
-/** Normalize the `Interview.questions` JSON blob into a sorted array. */
-function normalizeStoredQuestions(raw: unknown): StoredInterviewQuestion[] {
-  if (!raw) return [];
+type StartVoiceClockResult =
+  | { status: "ready"; clock: VoiceSessionClock }
+  | { status: "not_found" | "not_ready" | "client_mismatch" };
 
-  if (Array.isArray(raw)) {
-    return raw as StoredInterviewQuestion[];
-  }
+/** A reconnect returns the existing clock. Only the active tab can start it. */
+export async function startVoiceInterviewClock(input: { interviewId: string; userId: string; clientId: string }): Promise<StartVoiceClockResult> {
+  return prisma.$transaction(async (tx) => {
+    const [interview] = await tx.$queryRaw<Array<{
+      status: string;
+      activeClientId: string | null;
+      voiceStartedAt: Date | null;
+      voiceDeadlineAt: Date | null;
+    }>>`
+      SELECT "status", "questions"->>'activeClientId' AS "activeClientId", "voiceStartedAt", "voiceDeadlineAt"
+      FROM "Interview"
+      WHERE "id" = ${input.interviewId} AND "userId" = ${input.userId}
+      FOR UPDATE
+    `;
+    if (!interview) return { status: "not_found" };
+    if (interview.status !== "READY" && interview.status !== "ONGOING") return { status: "not_ready" };
+    if (interview.activeClientId !== input.clientId) return { status: "client_mismatch" };
 
-  if (typeof raw === "object" && raw !== null && "questions" in raw) {
-    const questions = (raw as StoredQuestionsBlob).questions;
-    return Array.isArray(questions) ? questions : [];
-  }
+    const now = new Date();
+    const existing = voiceClockSnapshot(interview, now);
+    if (existing) return { status: "ready", clock: existing };
 
-  return [];
+    const deadline = new Date(now.getTime() + VOICE_SESSION_DURATION_MS);
+    // Write only the voice clock. Preserve first-answer startedAt and questions.
+    await tx.interview.update({
+      where: { id: input.interviewId },
+      data: { voiceStartedAt: now, voiceDeadlineAt: deadline },
+    });
+    return {
+      status: "ready",
+      clock: { startedAt: now.toISOString(), deadlineAt: deadline.toISOString(), serverNow: now.toISOString() },
+    };
+  });
 }
 
-function toVoiceQuestion(q: StoredInterviewQuestion): VoiceQuestion {
-  const display = q.displayQuestion ?? "";
+function toVoiceQuestion(q: StoredVoiceQuestion): VoiceQuestion {
   return {
     sequence: q.sequence,
-    ttsTranscript: q.ttsTranscript?.trim() || display,
-    displayQuestion: display,
-    category: q.category ?? "technical",
-    difficulty: q.difficulty ?? "medium",
+    ttsTranscript: q.ttsTranscript.trim() || q.displayQuestion,
+    displayQuestion: q.displayQuestion,
+    category: q.category,
+    difficulty: q.difficulty,
   };
 }
 
@@ -101,9 +111,7 @@ export async function getInterviewQuestions(
     throw new Error("INTERVIEW_NOT_FOUND");
   }
 
-  return normalizeStoredQuestions(interview.questions)
-    .sort((a, b) => a.sequence - b.sequence)
-    .map(toVoiceQuestion);
+  return readStoredVoiceQuestions(interview.questions).map(toVoiceQuestion);
 }
 
 /**
@@ -120,7 +128,7 @@ export async function saveAnswerAndAdvance(
   const totalQuestions = questions.length;
   console.log(`[VoiceService] Found ${totalQuestions} questions for interview. Input sequence: ${input.sequence}`);
 
-  await saveInterviewAnswer({
+  const { answers } = await saveInterviewAnswer({
     interviewId: input.interviewId,
     userId: input.userId,
     sequence: input.sequence,
@@ -134,15 +142,10 @@ export async function saveAnswerAndAdvance(
   }
 
 
-  // Next question is the one whose sequence directly follows the answered one.
-  const nextQuestion =
-    questions.find((q) => q.sequence > input.sequence) ?? null;
+  const nextIndex = pendingVoiceQuestionIndex(questions, answers.map((answer) => answer.sequence));
+  const nextQuestion = questions[nextIndex] ?? null;
 
   console.log(`[VoiceService] Next question selected: ${nextQuestion ? `sequence ${nextQuestion.sequence}` : 'null (Done)'}`);
-
-  const nextIndex = nextQuestion
-    ? questions.findIndex((q) => q.sequence === nextQuestion.sequence)
-    : totalQuestions;
 
   return {
     done: nextQuestion === null,

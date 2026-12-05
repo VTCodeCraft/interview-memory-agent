@@ -117,6 +117,8 @@ model Interview {
   difficulty       Difficulty?
   status           InterviewStatus @default(PENDING)
   startedAt        DateTime?
+  voiceStartedAt   DateTime?
+  voiceDeadlineAt  DateTime?
   endedAt          DateTime?
   questions        Json?
   answer           Answer?

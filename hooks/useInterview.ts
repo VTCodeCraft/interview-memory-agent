@@ -268,6 +268,7 @@ export function useInterview() {
           id: data.interviewId,
           role: data.role,
           status: "in_progress" as any,
+          voiceClock: data.voiceClock,
           questions: (data.questions ?? []).map(mapGeneratedQuestion),
           answers: [],
           createdAt: data.createdAt,
