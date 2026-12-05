@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/db/prisma";
-import { evaluateInterview } from "@/services/interview.service";
+import { evaluateInterview } from "@/services/interviewEvaluation.service";
 import { saveReport, getReport } from "@/services/report.service";
 import { persistInterviewMemory } from "@/services/memory.service";
 import { finalizeUsage, abortPipeline } from "@/services/pipelineUsage.service";

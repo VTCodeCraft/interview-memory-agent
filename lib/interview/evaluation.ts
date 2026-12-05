@@ -1,1 +1,1 @@
-export { evaluateInterview } from "@/services/interview.service";
+export { evaluateInterview } from "@/services/interviewEvaluation.service";
